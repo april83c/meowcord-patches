@@ -1,5 +1,6 @@
 import {
     ApiConfiguration,
+    AutomodConfiguration,
     CdnConfiguration,
     ClientConfiguration,
     ComponentConfiguration,
@@ -9,6 +10,7 @@ import {
     EndpointConfiguration,
     ExternalTokensConfiguration,
     ExternalRequestConfiguration,
+    FederationConfiguration,
     GeneralConfiguration,
     GifConfiguration,
     GuildConfiguration,
@@ -51,5 +53,7 @@ export class ConfigValue {
     components = new ComponentConfiguration();
     embeds = new EmbedConfiguration();
     integrations = new IntegrationConfiguration();
+    automod: AutomodConfiguration = new AutomodConfiguration();
+    federation: FederationConfiguration = new FederationConfiguration();
     defaultsRevision: number = 0;
 }

@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: AGPL-3.0-only */
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const fs = require("node:fs");
@@ -77,12 +76,25 @@ test("mandatory storage quotas serialize concurrent writers and reconcile failed
     );
     const { QuotaStorage } = fixture.exports;
     await pool.query(`CREATE TABLE storage_runtime_objects(namespace varchar(128),path varchar(2048),principal varchar(128),category varchar,budget_principal varchar(128) NOT NULL,
-        bytes bigint NOT NULL DEFAULT 0 CHECK(bytes>=0),reserved_bytes bigint NOT NULL DEFAULT 0 CHECK(reserved_bytes>=0),pending boolean NOT NULL DEFAULT false,operation_generation varchar NOT NULL DEFAULT '',
+        bytes bigint NOT NULL DEFAULT 0 CHECK(bytes>=0),reserved_bytes bigint NOT NULL DEFAULT 0 CHECK(reserved_bytes>=0),pending boolean NOT NULL DEFAULT false,operation_generation varchar NOT NULL DEFAULT '',last_used_at bigint NOT NULL DEFAULT 0,
         PRIMARY KEY(namespace,path))`);
+    await pool.query(
+        "CREATE TABLE storage_cache_evictions(namespace varchar(128) PRIMARY KEY,objects bigint NOT NULL DEFAULT 0,bytes bigint NOT NULL DEFAULT 0,last_evicted_at bigint)",
+    );
+    const usageMigration = { exports: {} };
+    vm.runInNewContext(
+        ts.transpileModule(fs.readFileSync("src/database/migration/postgres/1793216604917-StorageRuntimeUsage.ts", "utf8"), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText,
+        { module: usageMigration, exports: usageMigration.exports },
+    );
+    await new usageMigration.exports.StorageRuntimeUsage1793216604917().up({ isTransactionActive: false, query: (sql) => pool.query(sql) });
     await pool.query("CREATE TABLE webhooks(id varchar PRIMARY KEY,user_id varchar)");
-    await pool.query("CREATE TABLE applications(id varchar PRIMARY KEY,owner_id varchar)");
+    await pool.query("CREATE TABLE users(id varchar PRIMARY KEY,bot boolean NOT NULL DEFAULT false)");
+    await pool.query("INSERT INTO users VALUES('1',false),('2',false)");
+    await pool.query("CREATE TABLE applications(id varchar PRIMARY KEY,owner_id varchar,bot_user_id varchar)");
     await pool.query("INSERT INTO webhooks VALUES('10','1')");
-    await pool.query("INSERT INTO applications VALUES('20','1')");
+    await pool.query("INSERT INTO applications VALUES('20','1',NULL)");
     const objects = new Map();
     let failure = "";
     const backend = {
@@ -140,11 +152,10 @@ test("mandatory storage quotas serialize concurrent writers and reconcile failed
     assert.equal((await pool.query("SELECT principal,bytes FROM storage_runtime_objects WHERE path='moved'")).rows[0].principal, "user:2");
     await assert.rejects(restarted.set("spoof", Buffer.alloc(1), "user:999"), (error) => error.code === 403);
     await ownership.run("system:cache", () => restarted.set("cache", Buffer.alloc(4)));
-    await assert.rejects(
-        ownership.run("system:cache", () => restarted.set("cache2", Buffer.alloc(1))),
-        (error) => error.code === 413,
-    );
-    await restarted.delete("cache");
+    await ownership.run("system:cache", () => restarted.set("cache2", Buffer.alloc(1)));
+    assert.equal(objects.has("cache"), false);
+    assert.equal((await pool.query("SELECT objects,bytes FROM storage_cache_evictions")).rows[0].bytes, "4");
+    await restarted.delete("cache2");
     await restarted.set("webhook-file", Buffer.alloc(4), "webhook:10");
     await assert.rejects(restarted.set("app-file", Buffer.alloc(3), "application:20"), (error) => error.code === 413);
     await pool.query("DELETE FROM webhooks WHERE id='10'");
@@ -169,14 +180,28 @@ test("mandatory storage quotas serialize concurrent writers and reconcile failed
     const remoteStorage = new QuotaStorage(remote, "remote-fixture");
     remoteFailure = true;
     await assert.rejects(remoteStorage.set("remote", Buffer.alloc(3), "user:2"));
-    assert.equal((await pool.query("SELECT pending FROM storage_runtime_objects WHERE path='remote'")).rows[0].pending, true);
-    await assert.rejects(remoteStorage.set("remote", Buffer.alloc(1), "user:2"), (error) => error.code === 503);
+    assert.deepEqual((await pool.query("SELECT bytes,reserved_bytes,pending FROM storage_runtime_objects WHERE path='remote'")).rows[0], {
+        bytes: "3",
+        reserved_bytes: "0",
+        pending: false,
+    });
+    remoteFailure = false;
+    await remoteStorage.set("remote", Buffer.alloc(1), "user:2");
     const reconciledRemote = new QuotaStorage(remote, "remote-fixture");
     await reconciledRemote.initialize();
     assert.equal((await pool.query("SELECT pending FROM storage_runtime_objects WHERE path='remote'")).rows[0].pending, false);
-    remoteFailure = false;
     await reconciledRemote.set("ambiguous", Buffer.alloc(2), "user:2");
     await pool.query("UPDATE storage_runtime_objects SET pending=true,reserved_bytes=1,operation_generation='unknown-generation' WHERE path='ambiguous'");
     await new QuotaStorage(remote, "remote-fixture").initialize();
     assert.equal((await pool.query("SELECT pending,reserved_bytes FROM storage_runtime_objects WHERE path='ambiguous'")).rows[0].pending, true);
+    const counted = await pool.query(
+        `SELECT namespace,'instance' AS scope,'' AS key,CAST(SUM(bytes+reserved_bytes) AS text) AS bytes,CAST(COUNT(*) AS text) AS objects FROM storage_runtime_objects GROUP BY namespace
+        UNION ALL SELECT namespace,'principal',budget_principal,CAST(SUM(bytes+reserved_bytes) AS text),CAST(COUNT(*) AS text) FROM storage_runtime_objects GROUP BY namespace,budget_principal
+        UNION ALL SELECT namespace,'cache','',CAST(SUM(bytes+reserved_bytes) AS text),CAST(COUNT(*) AS text) FROM storage_runtime_objects WHERE category='cache' GROUP BY namespace
+        ORDER BY 1,2,3`,
+    );
+    const kept = await pool.query(
+        "SELECT namespace,scope,key,CAST(bytes AS text) AS bytes,CAST(objects AS text) AS objects FROM storage_runtime_usage WHERE objects<>0 OR bytes<>0 ORDER BY 1,2,3",
+    );
+    assert.deepEqual(kept.rows, counted.rows);
 });

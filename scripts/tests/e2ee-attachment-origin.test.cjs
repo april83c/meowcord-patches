@@ -4,6 +4,7 @@ const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 const { MessageChannel } = require("node:worker_threads");
 const { buildSync } = require("esbuild");
+const { chromiumPath } = require("../util/chromium.cjs");
 const bundle = (contents) =>
     buildSync({
         stdin: { contents, resolveDir: process.cwd() },
@@ -147,6 +148,16 @@ test("validated ciphertext URLs follow opened origin and preserve complete signe
         "https://chat.example:9999/attachments/10/30/opaque.bin",
     );
 });
+test("attachments of a conversation hosted on another instance are read through the home's media proxy", () => {
+    const { attachmentCiphertextUrl } = registry("https://home.example");
+    const proxied = "https://home.example/federation-media/host.example/attachments/77/30/opaque.bin?ex=1&hm=x";
+    assert.equal(attachmentCiphertextUrl(proxied, "10", "opaque.bin", "https://home.example", "@77@host.example"), proxied);
+    assert.equal(attachmentCiphertextUrl(proxied, "10", "opaque.bin", "https://home.example"), null);
+    assert.equal(attachmentCiphertextUrl(proxied, "10", "opaque.bin", "https://home.example", "@78@host.example"), null);
+    assert.equal(attachmentCiphertextUrl(proxied, "10", "opaque.bin", "https://home.example", "@77@other.example"), null);
+    assert.equal(attachmentCiphertextUrl(proxied, "77", "opaque.bin", "https://home.example"), null);
+    assert.equal(attachmentCiphertextUrl(proxied, "10", "other.bin", "https://home.example", "@77@host.example"), null);
+});
 test("actual attachment registry feeds normalized URL to actual service worker and decrypts identical bytes", async () => {
     for (const origin of ["https://chat.example:8443", "http://chat.example:8080"]) {
         const f = await fixture(origin),
@@ -260,7 +271,7 @@ test("real browser service worker fetches registered ciphertext from opened orig
     let browser;
     try {
         browser = await chromium.launch({
-            executablePath: process.env.CHROME_PATH || "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            executablePath: chromiumPath(),
             headless: true,
         });
         const context = await browser.newContext();

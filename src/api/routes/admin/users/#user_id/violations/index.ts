@@ -3,7 +3,17 @@ import { In } from "typeorm";
 import { route } from "@spacebar/api/middlewares";
 import { User } from "@spacebar/database";
 import { AdminViolationCreateSchema } from "@spacebar/schemas";
-import { accountStanding, automaticAccountStanding, getUserViolations, isActiveViolation, issueViolation, PERMANENT_VIOLATION_EXPIRY } from "@spacebar/api/util";
+import { assertShadowUserEditable } from "@spacebar/api/util/utility/federatedAdmin";
+import {
+    accountStanding,
+    assertCanActOnUser,
+    assertCanViewUser,
+    automaticAccountStanding,
+    getUserViolations,
+    isActiveViolation,
+    issueViolation,
+    PERMANENT_VIOLATION_EXPIRY,
+} from "@spacebar/api/util";
 
 const router = Router({ mergeParams: true });
 
@@ -12,7 +22,7 @@ const PERMANENT = PERMANENT_VIOLATION_EXPIRY;
 export async function describeStanding(user_id: string) {
     const user = await User.findOneOrFail({
         where: { id: user_id },
-        select: { id: true, disabled: true, account_standing: true },
+        select: { id: true, disabled: true, account_standing: true, suspended_until: true },
     });
     const violations = await getUserViolations(user_id);
     const issuers = await User.find({
@@ -52,11 +62,12 @@ export async function describeStanding(user_id: string) {
 router.get(
     "/",
     route({
-        right: "MANAGE_USERS",
+        right: "VIEW_MODERATION",
         spacebarOnly: true,
         description: "A user's account standing and violations",
     }),
     async (req: Request, res: Response) => {
+        await assertCanViewUser(req, req.params.user_id as string);
         res.json(await describeStanding(req.params.user_id as string));
     },
 );
@@ -64,7 +75,7 @@ router.get(
 router.post(
     "/",
     route({
-        right: "MANAGE_USERS",
+        right: "MODERATE_USERS",
         spacebarOnly: true,
         requestBody: "AdminViolationCreateSchema",
         description: "Add a violation to a user's account standing",
@@ -72,7 +83,8 @@ router.post(
     async (req: Request, res: Response) => {
         const body = req.body as AdminViolationCreateSchema;
         const user_id = req.params.user_id as string;
-        await User.findOneOrFail({ where: { id: user_id }, select: { id: true } });
+        assertShadowUserEditable(await User.findOneOrFail({ where: { id: user_id }, select: { id: true, federated_instance: true } }), ["account standing"]);
+        await assertCanActOnUser(req, user_id);
         await issueViolation(user_id, body, req.user_id);
 
         res.status(201).json(await describeStanding(user_id));

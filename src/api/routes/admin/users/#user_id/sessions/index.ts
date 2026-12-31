@@ -1,7 +1,7 @@
 import { Request, Response, Router } from "express";
 import { In } from "typeorm";
 import { route } from "@spacebar/api/middlewares";
-import { revokeStaleE2eeDevices } from "@spacebar/api/util";
+import { assertCanViewUser, revokeStaleE2eeDevices } from "@spacebar/api/util";
 import { Session, User } from "@spacebar/database";
 import { emitEvent, Event } from "@spacebar/util";
 import { AdminSessionsRevokeSchema } from "@spacebar/schemas";
@@ -18,12 +18,13 @@ const loadTarget = (req: Request) =>
 router.get(
     "/",
     route({
-        right: "MANAGE_USERS",
+        right: "VIEW_USERS",
         spacebarOnly: true,
         description: "A user's signed-in sessions, most recently used first",
     }),
     async (req: Request, res: Response) => {
         const user = await loadTarget(req);
+        await assertCanViewUser(req, user.id);
         const sessions = await Session.find({ where: { user_id: user.id } });
         res.json(
             sessions
@@ -47,7 +48,7 @@ router.get(
 router.post(
     "/logout",
     route({
-        right: "MANAGE_USERS",
+        right: "SUPPORT_USERS",
         spacebarOnly: true,
         requestBody: "AdminSessionsRevokeSchema",
         description: "End some or all of a user's sessions",

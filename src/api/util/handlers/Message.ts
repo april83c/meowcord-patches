@@ -1,10 +1,10 @@
-import { sqlArrayIncludes } from "@spacebar/database/Sql";
 import { HTTPError } from "lambert-server/HTTPError";
 import { In, Raw } from "typeorm";
 // noinspection ES6PreferShortImport -- Causes a circular reference...
-import { fillMessageUrlEmbeds } from "../utility/EmbedHandlers";
+import { fillComponentMedia, fillMessageUrlEmbeds } from "../utility/EmbedHandlers";
 import { resolveSoundmoji } from "../utility/Soundboard";
-import { getDatabase, Application, Attachment, Channel, CloudAttachment, Guild, Member, Message, ReadState, Role, Sticker, User, Webhook } from "@spacebar/database";
+import { enforceMessageAutomod } from "../utility/instanceAutomod";
+import { getDatabase, Application, Attachment, Channel, CloudAttachment, Guild, Member, Message, Role, Sticker, User, Webhook } from "@spacebar/database";
 import { Stopwatch, Random, normalizeLineEndings } from "@spacebar/extensions";
 import {
     Config,
@@ -23,12 +23,11 @@ import {
     MessageFlags,
     MessageUpdateEvent,
     Permissions,
-    Rights,
+    effectiveRights,
     ROLE_MENTION,
-    Snowflake,
     TraceNode,
     TraceRoot,
-    TraceSubTree,
+    trackBackground,
     USER_MENTION,
 } from "@spacebar/util";
 import {
@@ -43,7 +42,6 @@ import {
     MessageCreateCloudAttachment,
     MessageReferenceType,
     MessageType,
-    ReadStateType,
     UnfurledMediaItem,
     v1CompTypes,
 } from "@spacebar/schemas";
@@ -51,10 +49,11 @@ import { scheduleSavedPoll } from "../utility/polls";
 import { assertMessageSlowmode } from "./Slowmode";
 import { downloadRemoteMedia } from "../utility/remoteMedia";
 import { applyE2eeToMessage } from "../utility/e2ee";
-import { getMentionedUsers } from "../utility/notifications";
+import { addMentions, getMentionedUsers } from "../utility/notifications";
 import { MessageOptionAttachment, MessageOptions } from "@spacebar/util/dtos/MessageOptions";
 
 import { COMPONENTS_V2, componentMessageErrors, messageComponentErrors, messageComponentText } from "./ComponentValidation";
+import { embedCharacterCount } from "@spacebar/api/util/handlers/FieldCaps";
 
 const allow_empty = false;
 // TODO: check webhook, application, system author, stickers
@@ -101,16 +100,12 @@ async function processMedia(media: UnfurledMediaItem, messageId: string, batchId
     let delWhenDone = false;
     const cleanup = async () => {
         if (!delWhenDone) return;
-        try {
-            const deletion = await fetch(`${Config.get().cdn.endpointPrivate?.replace(/\/+$/, "")}/attachments/${attEnt.uploadFilename}`, {
-                headers: { signature: Config.get().security.requestSignature || "" },
-                method: "DELETE",
-                signal: AbortSignal.timeout(15000),
-            });
-            await deletion.body?.cancel();
-        } finally {
-            await attEnt.remove();
-        }
+        const deletion = await fetch(`${Config.get().cdn.endpointPrivate?.replace(/\/+$/, "")}/attachments/${attEnt.uploadFilename}`, {
+            headers: { signature: Config.get().security.requestSignature || "" },
+            method: "DELETE",
+            signal: AbortSignal.timeout(15000),
+        });
+        await deletion.body?.cancel();
     };
     try {
         if (url.protocol === "attachment:") {
@@ -167,8 +162,17 @@ async function processMedia(media: UnfurledMediaItem, messageId: string, batchId
             });
         }
 
+        const realAtt = Attachment.create({
+            filename: attEnt.userFilename,
+            size: attEnt.size,
+            height: attEnt.height,
+            width: attEnt.width,
+            content_type: attEnt.contentType || attEnt.userOriginalContentType,
+            channel_id: channel.id,
+            message_id: messageId,
+        });
         const cloneResponse = await fetch(
-            `${Config.get().cdn.endpointPrivate?.replace(/\/+$/, "")}/attachments/${attEnt.uploadFilename}/clone_to_message/${messageId}?channel_id=${channel.id}`,
+            `${Config.get().cdn.endpointPrivate?.replace(/\/+$/, "")}/attachments/${attEnt.uploadFilename}/clone_to_message/${messageId}?channel_id=${channel.id}&attachment_id=${realAtt.id}`,
             {
                 method: "POST",
                 signal: AbortSignal.timeout(15000),
@@ -187,15 +191,6 @@ async function processMedia(media: UnfurledMediaItem, messageId: string, batchId
         media.proxy_url = `${Config.get().cdn.endpointPublic?.replace(/\/+$/, "")}/${cloneRespBody.new_path}`;
         if (url.protocol === "attachment:") media.url = media.proxy_url;
 
-        const realAtt = Attachment.create({
-            filename: attEnt.userFilename,
-            size: attEnt.size,
-            height: attEnt.height,
-            width: attEnt.width,
-            content_type: attEnt.contentType || attEnt.userOriginalContentType,
-            channel_id: channel.id,
-            message_id: messageId,
-        });
         await realAtt.save();
 
         //TODO maybe this needs to be a new DB object? I don't see a reason to do this rn though, though this id *should* technically be different from the id of the attachment
@@ -413,12 +408,17 @@ export function resolveMessageComponentAttachments(components: unknown, attachme
 function checkMessageLimits(opts: MessageOptions) {
     const componentErrors = componentMessageErrors(opts);
     if (Object.keys(componentErrors).length) throw FieldErrors(componentErrors);
-    const { maxCharacters, maxEmbeds, maxEmbedCharacters } = Config.get().limits.message;
+    const { maxCharacters, maxEmbeds, maxEmbedCharacters, maxAttachments } = Config.get().limits.message;
     const errors: Record<string, { code: string; message: string }> = {};
     if (opts.content && opts.content.length > maxCharacters)
         errors.content = {
             code: "BASE_TYPE_MAX_LENGTH",
             message: `Must be ${maxCharacters} or fewer in length.`,
+        };
+    if ((opts.attachments?.length ?? 0) > maxAttachments)
+        errors.attachments = {
+            code: "BASE_TYPE_MAX_LENGTH",
+            message: `Must be ${maxAttachments} or fewer in length.`,
         };
     const embeds = opts.embeds ?? [];
     if (embeds.length > maxEmbeds)
@@ -426,24 +426,11 @@ function checkMessageLimits(opts: MessageOptions) {
             code: "BASE_TYPE_MAX_LENGTH",
             message: `Must be ${maxEmbeds} or fewer in length.`,
         };
-    else {
-        const length = (value: unknown) => (typeof value === "string" ? value.length : 0);
-        const total = embeds.reduce(
-            (sum, embed) =>
-                sum +
-                length(embed.title) +
-                length(embed.description) +
-                length(embed.footer?.text) +
-                length(embed.author?.name) +
-                (embed.fields ?? []).reduce((fields, field) => fields + length(field.name) + length(field.value), 0),
-            0,
-        );
-        if (total > maxEmbedCharacters)
-            errors.embeds = {
-                code: "MAX_EMBED_SIZE_EXCEEDED",
-                message: `Embed size exceeds maximum size of ${maxEmbedCharacters}`,
-            };
-    }
+    else if (embedCharacterCount(embeds) > maxEmbedCharacters)
+        errors.embeds = {
+            code: "MAX_EMBED_SIZE_EXCEEDED",
+            message: `Embed size exceeds maximum size of ${maxEmbedCharacters}`,
+        };
     if (Object.keys(errors).length) throw FieldErrors(errors);
 }
 
@@ -469,6 +456,16 @@ export async function handleMessage(
                   relations: { recipients: true },
               });
     if (!channel || !opts.channel_id) throw new HTTPError("Channel not found", 404);
+
+    if (opts.author_id && !opts.webhook_id && !opts.interaction_metadata && !opts.encrypted && [MessageType.DEFAULT, MessageType.REPLY].includes(opts.type ?? MessageType.DEFAULT))
+        await enforceMessageAutomod({
+            user_id: opts.author_id,
+            text: [opts.content, opts.poll?.question?.text, ...(opts.poll?.answers ?? []).map((answer) => answer.poll_media?.text)].filter(Boolean).join("\n"),
+            edit: !!opts.edited_timestamp,
+            guild_id: channel.guild_id,
+            channel_id: channel.id,
+            message_id: opts.id,
+        });
 
     const authorPermission = opts.author_id && !opts.webhook_id && !opts.interaction_metadata ? known.permission : undefined;
     let permission: null | Permissions = null;
@@ -504,7 +501,7 @@ export async function handleMessage(
         message.author = await User.findOneOrFail({
             where: { id: opts.author_id },
         });
-        const rights = new Rights(message.author.rights);
+        const rights = await effectiveRights(message.author.id, message.author.rights);
         message.author.clean_data();
         rights.hasThrow("SEND_MESSAGES");
     }
@@ -519,7 +516,7 @@ export async function handleMessage(
     }
     if (!known.deferChannelUpdates && !isEdit && !ephermal) {
         channel.last_message_id = message.id;
-        await Channel.update({ id: channel.id }, { last_message_id: message.id });
+        await Channel.advanceLastMessage(channel.id, message.id);
     }
 
     // TODO: Removed cloud attachment handling being inline - handle components!
@@ -649,6 +646,7 @@ export async function handleMessage(
                     },
                 });
                 if (!referenced && opts.message_reference.fail_if_not_exists !== false) throw DiscordApiErrors.UNKNOWN_MESSAGE;
+                if (referenced && (referenced.guild_id ?? null) !== (channel.guild_id ?? null)) throw new HTTPError("You can only reference messages from this guild");
                 if (referenced && referenced.channel_id !== opts.message_reference.channel_id && opts.type !== MessageType.THREAD_STARTER_MESSAGE)
                     throw new HTTPError("Referenced message not found in the specified channel", 404);
                 if (referenced) message.referenced_message = referenced;
@@ -761,7 +759,11 @@ export async function handleMessage(
 }
 
 // TODO: cache link result in db
-export async function postHandleMessage(message: Message, permission?: Permissions) {
+export function postHandleMessage(message: Message, permission?: Permissions) {
+    return trackBackground(handlePostedMessage(message, permission));
+}
+
+async function handlePostedMessage(message: Message, permission?: Permissions) {
     message.clean_data();
 
     message.embeds ??= [];
@@ -770,6 +772,7 @@ export async function postHandleMessage(message: Message, permission?: Permissio
         embed.type ||= EmbedType.rich;
     });
 
+    await fillComponentMedia(message);
     if (message.isWebhook || (permission ?? (await getPermission(message.author_id, message.channel.guild_id, message.channel_id))).has(Permissions.FLAGS.EMBED_LINKS))
         await fillMessageUrlEmbeds(message);
 }
@@ -919,23 +922,6 @@ export async function convertCloudAttachmentToAttachment(
     const permission = await getPermission(actorId, undefined, destinationChannelId);
     if (!permission.has(Permissions.FLAGS.VIEW_CHANNEL) || !permission.has(Permissions.FLAGS.ATTACH_FILES)) throw new HTTPError("Missing attachment permissions", 403);
 
-    const cloneResponse = await fetch(
-        `${Config.get().cdn.endpointPrivate?.replace(/\/+$/, "")}/attachments/${cloudAttachment.uploadFilename}/clone_to_message/${destinationMessageId}?channel_id=${destinationChannelId}`,
-        {
-            method: "POST",
-            headers: {
-                signature: Config.get().security.requestSignature || "",
-            },
-        },
-    );
-
-    if (!cloneResponse.ok) {
-        console.error(`[Message] Failed to clone attachment ${cloudAttachment.userFilename} to message ${destinationMessageId}`);
-        throw new HTTPError("Failed to process attachment: " + (await cloneResponse.text()), 500);
-    }
-
-    const cloneRespBody = (await cloneResponse.json()) as { success: boolean; new_path: string };
-
     const realAtt = Attachment.create({
         channel_id: destinationChannelId,
         message_id: destinationMessageId,
@@ -952,6 +938,23 @@ export async function convertCloudAttachmentToAttachment(
         description: cloudAttachmentReference.description,
         waveform: cloudAttachmentReference.waveform,
     });
+    const cloneResponse = await fetch(
+        `${Config.get().cdn.endpointPrivate?.replace(/\/+$/, "")}/attachments/${cloudAttachment.uploadFilename}/clone_to_message/${destinationMessageId}?channel_id=${destinationChannelId}&attachment_id=${realAtt.id}`,
+        {
+            method: "POST",
+            headers: {
+                signature: Config.get().security.requestSignature || "",
+            },
+            signal: AbortSignal.timeout(30000),
+        },
+    );
+
+    if (!cloneResponse.ok) {
+        console.error(`[Message] Failed to clone attachment ${cloudAttachment.userFilename} to message ${destinationMessageId}`);
+        throw new HTTPError("Failed to process attachment: " + (await cloneResponse.text()), 500);
+    }
+
+    const cloneRespBody = (await cloneResponse.json()) as { success: boolean; new_path: string };
 
     return realAtt;
 }
@@ -1074,7 +1077,7 @@ async function handleMessageMentionsAsync(message: Message, allowed?: AllowedMen
         if (referencedMessage && referencedMessage.author_id !== message.author_id && allowed?.replied_user !== false) {
             const repliedUser =
                 referencedMessage.author?.id === referencedMessage.author_id ? referencedMessage.author : await User.findOne({ where: { id: referencedMessage.author_id } });
-            if (repliedUser) message.mentions.push(repliedUser);
+            if (repliedUser && !message.mentions.some((user) => user.id === repliedUser.id)) message.mentions.push(repliedUser);
         }
 
         if (message.embeds[0]?.type === EmbedType.poll_result) {
@@ -1101,52 +1104,6 @@ async function handleMessageMentionsAsync(message: Message, allowed?: AllowedMen
     trace.calls.push("fillMessageMentionProperties", {
         micros: sw.getElapsedAndReset().totalMicroseconds,
     });
-
-    const fillInMissingIDs = async (ids: string[], trace?: TraceSubTree) => {
-        const fillMessageSw = Stopwatch.startNew(),
-            subSw = Stopwatch.startNew();
-        const subTrace: TraceSubTree = { micros: 0, calls: [] };
-        try {
-            const uniqueIds = [...new Set(ids)];
-            for (let offset = 0; offset < uniqueIds.length; offset += 1000) {
-                const chunk = uniqueIds.slice(offset, offset + 1000);
-                const states = await ReadState.find({
-                    where: {
-                        user_id: In(chunk),
-                        channel_id: channel.id,
-                        read_state_type: ReadStateType.CHANNEL,
-                    },
-                    select: { user_id: true },
-                });
-                subTrace.calls.push("findReadStates", {
-                    micros: subSw.getElapsedAndReset().totalMicroseconds,
-                });
-
-                const existingIds = new Set(states.map((state) => state.user_id));
-                const missingIds = chunk.filter((id) => !existingIds.has(id));
-                subTrace.calls.push("collectMissingIds", {
-                    micros: subSw.getElapsedAndReset().totalMicroseconds,
-                });
-                if (!missingIds.length) continue;
-
-                const newStates = missingIds.map((user_id) => ({
-                    id: Snowflake.generate(),
-                    user_id,
-                    channel_id: channel.id,
-                    read_state_type: ReadStateType.CHANNEL,
-                }));
-                await ReadState.createQueryBuilder().insert().values(newStates).orIgnore().execute();
-                subTrace.calls.push("insertNewReadStatesChunked", {
-                    micros: subSw.getElapsedAndReset().totalMicroseconds,
-                });
-            }
-        } finally {
-            trace?.calls.push(`fillInMissingIDs(${ids.length})`, {
-                micros: fillMessageSw.getElapsedAndReset().totalMicroseconds,
-                calls: subTrace.calls,
-            });
-        }
-    };
 
     if (isEdit) {
         trace.calls.push("skipReadStatesForEdit", {
@@ -1185,11 +1142,7 @@ async function handleMessageMentionsAsync(message: Message, allowed?: AllowedMen
         trace.calls.push("getMentionedUsers", { micros: sw.getElapsedAndReset().totalMicroseconds });
 
         if (users.size) {
-            await fillInMissingIDs([...users], trace);
-            await ReadState.query(
-                `UPDATE read_states SET mention_count = mention_count + 1 WHERE channel_id = $1 AND read_state_type = $2 AND ${sqlArrayIncludes("user_id", "$3")}`,
-                [channel.id, ReadStateType.CHANNEL, [...users]],
-            );
+            await addMentions(channel.id, users);
             trace.calls.push("updateMentionedUserReadStates", {
                 micros: sw.getElapsedAndReset().totalMicroseconds,
             });

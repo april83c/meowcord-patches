@@ -1,5 +1,6 @@
 import { Attachments, UploadRef } from "./attachments";
-import { E2eeError, Engine, errorText, FALLBACK_CONTENT, RawMessage } from "./engine";
+import { E2eeError, Engine, errorText, FALLBACK_CONTENT, mentionedIn, PLAINTEXT_CACHE_SIZE, RawMessage } from "./engine";
+import { BoundedMap } from "./boundedMap";
 import { Payload, StickerMeta } from "./files";
 import { DispatchHandler, Dispatcher, FluxAction, GatewayStore, HttpCall, HttpClient, HttpMethod, HttpOptions, HttpResponse } from "./webpack";
 import { t } from "./i18n";
@@ -27,6 +28,8 @@ const contentFor = (state: MessageState | undefined, fallback?: string, trustsSe
 
 const SEARCH_URL = /^\/channels\/(\d+)\/messages\/search(\/tabs)?$/;
 const SEARCH_PAGES = 10;
+const READABLE_CHANNELS = 50;
+const READABLE_PER_CHANNEL = SEARCH_PAGES * 100 + 1000;
 
 interface SearchQuery {
     content?: string;
@@ -54,6 +57,7 @@ export interface HookContext {
 }
 
 const AUTH_URL = /^\/auth\/(login|register)$/;
+const REPORT_URL = /^\/reporting\/(message|first_dm)$/;
 
 const MESSAGE_URL = /^\/channels\/(\d+)\/messages(?:\/(\d+))?$/;
 
@@ -83,20 +87,24 @@ export const createHooks = (ctx: HookContext) => {
     const inflight = new Map<string, Promise<void>>();
 
     const retry = new Map<string, RawMessage>();
-    const readable = new Map<string, Map<string, RawMessage>>();
+    const readable = new BoundedMap<string, Map<string, RawMessage>>(READABLE_CHANNELS);
     const searched = new Map<string, number>();
-    const payloads = new Map<string, Payload>();
+    const payloads = new BoundedMap<string, Payload>(PLAINTEXT_CACHE_SIZE);
     let dispatcher: Dispatcher | null = null;
     const clone = (message: RawMessage) => JSON.parse(JSON.stringify(message)) as RawMessage;
 
     const remember = (message: RawMessage) => {
         let channel = readable.get(message.channel_id);
-        if (!channel) readable.set(message.channel_id, (channel = new Map()));
+        if (!channel) readable.set(message.channel_id, (channel = new BoundedMap(READABLE_PER_CHANNEL)));
         channel.set(message.id, clone(message));
     };
 
     const show = (message: RawMessage, payload: Payload) => {
         ctx.attachments.apply(message, payload);
+        const mentioned = mentionedIn(payload.content);
+        const replied = message.referenced_message?.author?.id;
+        if (Array.isArray(message.mentions)) message.mentions = message.mentions.filter((user) => mentioned.has(user?.id) || user?.id === replied);
+        if (/@(everyone|here)\b/.test(payload.content)) message.mention_everyone = true;
         // the official account's safety notices travel inside the encrypted payload; the native card draws from an embed
         // on the message, so it is rebuilt here. Anybody else's embeds are ignored, so a user can't fake a notice.
         if (payload.embeds?.length && message.author?.system === true) {
@@ -108,7 +116,7 @@ export const createHooks = (ctx: HookContext) => {
 
     // Encrypted messages carry no server-made previews. The links found after decrypting are looked up one by one
     // (the server learns the links, not the message) and the previews are attached on this device only
-    const previewed = new Map<string, unknown[]>();
+    const previewed = new BoundedMap<string, unknown[]>(500);
     const previews = (message: RawMessage) => {
         try {
             if (localStorage.getItem("fosscord-e2ee-previews") === "0") return;
@@ -140,7 +148,7 @@ export const createHooks = (ctx: HookContext) => {
     // Soundmojis (<sound:guild:id>) are attached by the server for ordinary messages. For encrypted ones the ids found
     // after decrypting are looked up and the sounds attached here, before the message reaches the client's store: the
     // store reads them when it builds the message and ignores them on a later update
-    const soundCache = new Map<string, unknown>();
+    const soundCache = new BoundedMap<string, unknown>(1000);
     const soundmoji = async (message: RawMessage) => {
         const text = typeof message.content === "string" ? message.content : "";
         const refs = [...new Set([...text.matchAll(/<sound:(\d+):(\d+)>/g)].map(([, guild, sound]) => `${guild}:${sound}`))].slice(0, 25);
@@ -356,6 +364,41 @@ export const createHooks = (ctx: HookContext) => {
                         () => {},
                     );
                     return result;
+                }
+                const reported = (opts.body ?? {}) as { channel_id?: unknown; message_id?: unknown };
+                if (
+                    method === "post" &&
+                    REPORT_URL.test(path) &&
+                    typeof reported.channel_id === "string" &&
+                    typeof reported.message_id === "string" &&
+                    engine.isEncrypted(reported.channel_id)
+                ) {
+                    const report = (async () => {
+                        const res = await originals
+                            .get({ url: `/channels/${reported.channel_id}/messages`, query: { around: reported.message_id, limit: 50 }, rejectWithError: false })
+                            .catch(() => null);
+                        const nearby = (res?.ok ? res.body : []) as RawMessage[];
+                        const message = nearby.find((m) => m.id === reported.message_id);
+                        const key = message && (await engine.contentKey(message));
+                        const context = Object.fromEntries(
+                            (
+                                await Promise.all(
+                                    nearby
+                                        .filter((m) => m.id !== reported.message_id && m.encrypted)
+                                        .map(async (m) => [m.id, await engine.contentKey(m).catch(() => undefined)] as const),
+                                )
+                            ).filter(([, contextKey]) => contextKey),
+                        );
+                        return original(
+                            {
+                                ...opts,
+                                body: { ...(opts.body as object), ...(key && { e2ee_content_key: key }), ...(Object.keys(context).length && { e2ee_context_keys: context }) },
+                            },
+                            callback,
+                        );
+                    })();
+                    report.catch(() => {});
+                    return report;
                 }
                 if (method === "put" && ctx.attachments.isUpload(url)) {
                     const upload = (async () => {

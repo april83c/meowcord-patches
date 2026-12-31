@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: AGPL-3.0-only */
 import type { EntityManager } from "typeorm";
 
 export function databaseBackend(): "postgres" | "sqlite" {
@@ -40,3 +39,4 @@ export function sqlZipArrays(columns: { parameter: string; type: string; name: s
             .join(" ")}) AS t`;
 }
 export const sqlReturning = (statement: string) => (isSqlite() ? statement : `WITH returned AS (${statement}) SELECT * FROM returned`);
+export const sqlJsonText = (column: string, key: string) => (isSqlite() ? `json_extract(${column}, '$.${key}')` : `(${column}->>'${key}')`);

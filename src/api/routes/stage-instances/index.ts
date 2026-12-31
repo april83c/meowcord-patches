@@ -15,10 +15,12 @@ export const stageModerator = async (userId: string, channelId: string) => {
     if (!channel?.guild_id || channel.type !== ChannelType.GUILD_STAGE_VOICE) throw DiscordApiErrors.UNKNOWN_CHANNEL;
     const permissions = await getPermission(userId, channel.guild_id, channel.id);
     if (!permissions.has("VIEW_CHANNEL")) throw DiscordApiErrors.UNKNOWN_CHANNEL;
+    const moderator = permissions.has("MANAGE_CHANNELS") && permissions.has("MUTE_MEMBERS") && permissions.has("MOVE_MEMBERS");
+    if (moderator) permissions.assertMfa("MANAGE_CHANNELS");
     return {
         channel,
         permissions,
-        moderator: permissions.has("MANAGE_CHANNELS") && permissions.has("MUTE_MEMBERS") && permissions.has("MOVE_MEMBERS"),
+        moderator,
     };
 };
 
@@ -30,6 +32,8 @@ router.post("/", route({ responses: { 200: {}, 400: {}, 403: {}, 404: {} } }), a
     const { channel_id, topic, privacy_level, guild_scheduled_event_id, send_start_notification } = req.body ?? {};
     if (typeof channel_id !== "string") throw new HTTPError("channel_id is required", 400);
     if (typeof topic !== "string" || !topic.trim() || topic.length > 120) throw new HTTPError("topic must be 1-120 characters", 400);
+    if (guild_scheduled_event_id != null && (typeof guild_scheduled_event_id !== "string" || !/^\d{1,20}$/.test(guild_scheduled_event_id)))
+        throw new HTTPError("guild_scheduled_event_id must be a snowflake", 400);
     const { channel, moderator, permissions } = await stageModerator(req.user_id, channel_id);
     if (!moderator) throw DiscordApiErrors.MISSING_PERMISSIONS;
     if (await StageInstances.get(channel.id)) throw DiscordApiErrors.STAGE_ALREADY_OPEN;

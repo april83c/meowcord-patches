@@ -3,10 +3,11 @@ import { In } from "typeorm";
 import { getDatabase, Member } from "@spacebar/database";
 import { WebSocket, Payload, OPCODES, Send, handleOffloadedGatewayRequest } from "@spacebar/gateway";
 import { PublicUser, RequestGuildMembersSchema } from "@spacebar/schemas";
-import { Config, getPermission, getUserPresences, GuildMembersChunkEvent, Presence } from "@spacebar/util";
+import { Config, getPermission, getUserPresences, GuildMembersChunkEvent, Intents, Presence } from "@spacebar/util";
 import { check } from "./instanceOf";
+import { clampText, UserFieldCaps } from "@spacebar/util/util/UserFieldCaps";
 
-const FullMemberRequestWindow = 30_000;
+export const FullMemberRequestWindow = 30_000;
 
 export async function onRequestGuildMembers(this: WebSocket, { d }: Payload) {
     const startTime = Date.now();
@@ -23,14 +24,15 @@ export async function onRequestGuildMembers(this: WebSocket, { d }: Payload) {
 
     check.call(this, RequestGuildMembersSchema, d);
 
-    const { presences, nonce, query: requestQuery } = d as RequestGuildMembersSchema;
+    const { presences, nonce: requestNonce, query: requestQuery } = d as RequestGuildMembersSchema;
     let { limit, user_ids, guild_id } = d as RequestGuildMembersSchema;
+    const nonce = typeof requestNonce === "string" && requestNonce.length <= UserFieldCaps.memberRequestNonce ? requestNonce : undefined;
 
     // some discord libraries send empty string as query when they meant to send undefined, which was leading to errors being thrown in this handler
-    const query = requestQuery != "" ? requestQuery : undefined;
+    const query = requestQuery != "" ? clampText(requestQuery, UserFieldCaps.memberQuery) : undefined;
 
     guild_id = guild_id as string;
-    user_ids = user_ids as string[] | undefined;
+    user_ids = (user_ids as string[] | undefined)?.slice(0, UserFieldCaps.memberRequestUserIds);
 
     if (d.query && (!limit || Number.isNaN(limit))) {
         console.log("Query:", d);
@@ -45,11 +47,18 @@ export async function onRequestGuildMembers(this: WebSocket, { d }: Payload) {
     // TODO: Configurable limit?
     if ((query || (user_ids && user_ids.length > 0)) && (!limit || limit > 100)) limit = 100;
 
+    if (!(await Member.exists({ where: { id: this.user_id, guild_id } }))) return;
     const permissions = await getPermission(this.user_id, guild_id);
     permissions.hasThrow("VIEW_CHANNEL");
 
-    if (!query && !user_ids?.length && !limit && !this.isBot) {
-        if (!permissions.has("MANAGE_ROLES") && !permissions.has("KICK_MEMBERS") && !permissions.has("BAN_MEMBERS")) return;
+    const fullList = !query && !user_ids?.length;
+    const moderator = permissions.has("MANAGE_ROLES") || permissions.has("KICK_MEMBERS") || permissions.has("BAN_MEMBERS");
+    if (this.isBot && fullList && !this.intents?.has(Intents.FLAGS.GUILD_MEMBERS)) return;
+    const withPresences = !!presences && (!this.isBot || !!this.intents?.has(Intents.FLAGS.GUILD_PRESENCES));
+    if (fullList && limit && !this.isBot && !moderator) limit = Math.min(Math.abs(Number(limit)) || 100, 100);
+
+    if (fullList && !limit && !this.isBot) {
+        if (!moderator) return;
         const now = Date.now();
         this.fullMemberRequests ??= {};
         const last = this.fullMemberRequests[guild_id] ?? 0;
@@ -103,16 +112,18 @@ export async function onRequestGuildMembers(this: WebSocket, { d }: Payload) {
         if (!ids.length) break;
         cursor = ids[ids.length - 1];
         remaining -= ids.length;
-        const hydrated = await Member.find({
-            where: { guild_id, id: In(ids) },
-            relations: { user: true, roles: true },
-        });
+        const hydrated = await Member.attachRoles(
+            await Member.find({
+                where: { guild_id, id: In(ids) },
+                relations: { user: true },
+            }),
+        );
         const byId = new Map(hydrated.map((member) => [member.id, member]));
         const chunk = ids.map((id) => byId.get(id)).filter((member): member is Member => !!member);
         if (user_ids?.length) notFound = user_ids.filter((id) => !byId.has(id));
 
         let presenceList: Presence[] = [];
-        if (presences) {
+        if (withPresences) {
             const presenceMap = await getUserPresences(chunk.map((m) => m.id));
             presenceList = chunk.filter((m) => presenceMap.has(m.id)).map((m) => ({ user: { id: m.id } as PublicUser, ...presenceMap.get(m.id)! }));
         }

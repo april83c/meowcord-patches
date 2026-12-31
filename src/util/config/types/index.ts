@@ -1,4 +1,5 @@
 export * from "./ApiConfiguration";
+export * from "./AutomodConfiguration";
 export * from "./ClientConfiguration";
 export * from "./CdnConfiguration";
 export * from "./DefaultsConfiguration";
@@ -23,3 +24,4 @@ export * from "./TemplateConfiguration";
 export * from "./UsersConfiguration";
 export * from "./ComponentConfiguration";
 export * from "./EmbedConfiguration";
+export * from "./FederationConfiguration";

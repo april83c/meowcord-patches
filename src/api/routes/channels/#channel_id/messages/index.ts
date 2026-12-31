@@ -1,5 +1,17 @@
-import { assertCanSendDirectMessage, assertGuildVerification, assertNoHarmfulLinks, checkAutomod, publishUserMessage, recordGuildMemberDm } from "@spacebar/api/util";
-import { route } from "@spacebar/api/middlewares";
+import {
+    assertCanSendDirectMessage,
+    assertGuildVerification,
+    assertNoHarmfulLinks,
+    checkAutomod,
+    checkSpam,
+    enforceQuarantine,
+    messageAttachmentFacts,
+    publishUserMessage,
+    recordGuildMemberDm,
+    spamAttachmentHashes,
+} from "@spacebar/api/util";
+import { route, parsePayloadJson } from "@spacebar/api/middlewares";
+import { relayedAuthorship } from "@spacebar/api/util/utility/federationAuthorship";
 import { Application, Attachment, Channel, GuildInsights, Member, Message, ReadState, Recipient, User, Webhook } from "@spacebar/database";
 import {
     Config,
@@ -19,9 +31,11 @@ import { MessageOptionAttachment } from "@spacebar/util/dtos/MessageOptions";
 import { Request, Response, Router } from "express";
 import { HTTPError } from "lambert-server/HTTPError";
 import multer from "multer";
+import { boundedMemoryStorage, MAX_UPLOAD_REQUEST_BYTES } from "@spacebar/api/util/utility/boundedUpload";
 import { FindManyOptions, FindOperator, In, LessThan, MoreThan, MoreThanOrEqual } from "typeorm";
 import {
     AcknowledgeDeleteSchema,
+    ChannelType,
     isTextChannel,
     MessageCreateSchema,
     PartialUser,
@@ -91,18 +105,9 @@ router.get(
         const query: FindManyOptions<Message> & {
             where: { id?: FindOperator<string> | FindOperator<string>[] };
         } = {
-            relationLoadStrategy: "query",
             order: { id: "DESC" },
             take: limit,
             where: { channel_id },
-            relations: {
-                author: true,
-                mentions: true,
-                mention_roles: true,
-                mention_channels: true,
-                sticker_items: true,
-                attachments: true,
-            },
         };
 
         let messages: Message[];
@@ -147,6 +152,7 @@ router.get(
             if (after) messages.reverse();
         }
 
+        await Message.loadRelations(messages);
         const attach = async <K extends "webhook" | "application" | "thread">(
             key: K,
             ids: (message: Message) => string | null | undefined,
@@ -258,15 +264,14 @@ export async function fillInteractionUsers(messages: PublicMessage[]) {
     }
 }
 
-// TODO: config max upload size
 export const messageUpload = multer({
     limits: {
-        fileSize: Config.get().limits.message.maxAttachmentSize,
+        fileSize: Math.min(Config.get().limits.message.maxAttachmentSize, MAX_UPLOAD_REQUEST_BYTES),
         fields: 10,
         files: Config.get().limits.message.maxAttachments,
     },
-    storage: multer.memoryStorage(),
-}); // max upload 50 mb
+    storage: boundedMemoryStorage(),
+});
 /**
  TODO: dynamically change limit of MessageCreateSchema with config
 
@@ -279,13 +284,7 @@ export const messageUpload = multer({
 router.post(
     "/",
     messageUpload.any(),
-    (req, res, next) => {
-        if (req.body.payload_json) {
-            req.body = JSON.parse(req.body.payload_json);
-        }
-
-        next();
-    },
+    parsePayloadJson,
     route({
         requestBody: "MessageCreateSchema",
         stripNulls: {
@@ -308,7 +307,7 @@ router.post(
     }),
     async (req: Request, res: Response) => {
         const { channel_id } = req.params as { [key: string]: string };
-        const body = req.body as MessageCreateSchema;
+        const { mobile_network_type, signal_strength, ...body } = req.body as MessageCreateSchema;
         if (body.components?.length && !req.user_bot)
             throw FieldErrors({
                 components: {
@@ -321,7 +320,7 @@ router.post(
         const channel = req.channel!;
         if (channel.isThread()) {
             req.permission!.hasThrow("SEND_MESSAGES_IN_THREADS");
-            if (channel.thread_metadata?.locked && !req.permission!.has("MANAGE_THREADS")) throw DiscordApiErrors.THREAD_IS_LOCKED;
+            if (channel.thread_metadata?.locked && !req.permission!.hasWithMfa("MANAGE_THREADS")) throw DiscordApiErrors.THREAD_IS_LOCKED;
         } else {
             req.permission!.hasThrow("SEND_MESSAGES");
         }
@@ -379,6 +378,32 @@ router.post(
         }
 
         assertNoHarmfulLinks(body.content);
+        const files = (req.files as Express.Multer.File[]) ?? [];
+        await enforceQuarantine(
+            { user_id: req.user_id, federated: !!req.user?.federated_instance, bot: req.user_bot, system: req.user?.system, rights: req.rights },
+            {
+                content: body.content,
+                attachments: files.length + (body.attachments?.length ?? 0),
+                embeds: (body.embeds?.length ?? 0) + (body.embed ? 1 : 0),
+                guild_id: channel.guild_id,
+                channel_id: channel.id,
+            },
+        );
+        const attachmentFacts = files.length || body.attachments?.length ? await messageAttachmentFacts(files, body.attachments ?? [], req.user_id, channel.id) : [];
+        await checkSpam({
+            user_id: req.user_id,
+            channel,
+            content: body.content,
+            message_id: messageId,
+            permission: req.permission,
+            rights: req.rights,
+            bot: req.user_bot,
+            system: req.user?.system,
+            account: req.user,
+            knownRecipient: channel.type === ChannelType.DM && !dmViaGuilds.length,
+            encrypted: !!body.encrypted,
+            attachments: spamAttachmentHashes(attachmentFacts),
+        });
         if (channel.guild_id)
             await checkAutomod({
                 guild_id: channel.guild_id,
@@ -389,7 +414,6 @@ router.post(
                 message_id: messageId,
             });
 
-        const files = (req.files as Express.Multer.File[]) ?? [];
         let attachments: MessageOptionAttachment[];
         try {
             attachments = await uploadMessageFiles(`/attachments/${channel.id}/${messageId}`, files, body.attachments ?? []);
@@ -404,6 +428,8 @@ router.post(
             message_id: messageId,
             attachments,
             permission: req.permission,
+            attachmentHashes: attachmentFacts.map((fact) => fact.hash),
+            authorship: relayedAuthorship(req),
         });
         if (dmViaGuilds.length) {
             const recipient = channel.recipients?.find((r) => r.user_id !== req.user_id)?.user_id;

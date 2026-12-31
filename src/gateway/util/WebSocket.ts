@@ -1,6 +1,6 @@
 import WS from "ws";
 import { Deflate, Inflate } from "fast-zlib";
-import { Decoder, Encoder } from "@toondepauw/node-zstd";
+import { ZstdStreamEncoder } from "./ZstdStream";
 import { Session } from "@spacebar/database";
 import { Intents, ListenEventOpts, Permissions } from "@spacebar/util";
 import { QoSPayload } from "../opcodes/Heartbeat";
@@ -22,8 +22,7 @@ export interface WebSocket extends WS {
     shard_id?: bigint;
     deflate?: Deflate;
     inflate?: Inflate;
-    zstdEncoder?: Encoder;
-    zstdDecoder?: Decoder;
+    zstdEncoder?: ZstdStreamEncoder;
     heartbeatTimeout: NodeJS.Timeout;
     readyTimeout: NodeJS.Timeout;
     intents: Intents;
@@ -43,6 +42,9 @@ export interface WebSocket extends WS {
     resumeTimer?: NodeJS.Timeout;
     pendingDispatches?: Payload[];
     commandWindow?: { start: number; count: number };
+    frameWindow?: { start: number; count: number };
+    authenticating?: boolean;
+    lastSeenWrite?: number;
     presenceHistory?: number[];
     presenceTimer?: NodeJS.Timeout;
     isBot?: boolean;
@@ -50,4 +52,5 @@ export interface WebSocket extends WS {
     affinityUsers?: Set<string>;
     presenceSubscriptions?: Record<string, Set<string>>;
     member_lists?: Record<string, { channel_id: string; ranges: [number, number][]; key: string }>;
+    resumeGatewayUrl?: string;
 }

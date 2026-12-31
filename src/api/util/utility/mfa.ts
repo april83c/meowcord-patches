@@ -4,8 +4,8 @@ import { Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { verifyToken } from "node-2fa";
 import { In } from "typeorm";
-import { BackupCode, SecurityKey, Session, User, generateMfaBackupCodes, getDatabase } from "@spacebar/database";
-import { EVENT, Event, JwtKeypairManager, UserUpdateEvent, emitEvent } from "@spacebar/util";
+import { BackupCode, RateLimit, SecurityKey, Session, User, generateMfaBackupCodes, getDatabase } from "@spacebar/database";
+import { EVENT, Event, JwtKeypairManager, UserUpdateEvent, emitEvent, generateToken } from "@spacebar/util";
 import { PrivateUserProjection, UserFlags } from "@spacebar/schemas";
 import { revokeStaleE2eeDevices } from "./e2ee";
 import { PhoneVerification } from "./phoneVerification";
@@ -29,7 +29,7 @@ type Ticket = { typ: string; uid?: string; ch?: string; origin?: string; [key: s
 export const signTicket = (payload: Ticket, expiresIn = 300) => jwt.sign(payload, JwtKeypairManager.keypair.privateKey, { algorithm: "ES512", expiresIn });
 
 export function readTicket<T extends Ticket = Ticket>(token: unknown, typ: string): T | null {
-    if (typeof token !== "string" || !token) return null;
+    if (typeof token !== "string" || !token || token.length > 4096) return null;
     try {
         const decoded = jwt.verify(token, JwtKeypairManager.keypair.publicKey, {
             algorithms: ["ES512"],
@@ -65,6 +65,15 @@ export async function guardedMfaAttempt(ticket: string, verify: () => Promise<bo
     if (!(await verify())) return false;
     if (!(await consumeMfaTicket(database, hash))) throw MfaInvalidTicket();
     return true;
+}
+
+export const DIRECT_CODE_ATTEMPTS = 10;
+export const DIRECT_CODE_WINDOW_SECONDS = 15 * 60;
+
+export async function throttledCodeAttempt(user_id: string, verify: () => boolean | Promise<boolean>) {
+    const { hits } = await RateLimit.hit(`${user_id}:direct-mfa-code`, user_id, DIRECT_CODE_ATTEMPTS, DIRECT_CODE_WINDOW_SECONDS);
+    if (hits > DIRECT_CODE_ATTEMPTS) return false;
+    return verify();
 }
 
 export function verifyTotp(secret: string | undefined, code: unknown) {
@@ -174,7 +183,7 @@ type CredentialJson = {
 
 function parseCredential(credential: unknown): CredentialJson | null {
     if (typeof credential === "object" && credential) return credential as CredentialJson;
-    if (typeof credential !== "string") return null;
+    if (typeof credential !== "string" || credential.length > 16384) return null;
     try {
         return JSON.parse(credential);
     } catch {
@@ -189,11 +198,15 @@ function checkClientData(clientDataJSON: string, type: string, challenge: string
     return raw;
 }
 
-function checkAuthData(authData: Buffer, origin: string) {
+const USER_PRESENT = 0x01;
+const USER_VERIFIED = 0x04;
+
+function checkAuthData(authData: Buffer, origin: string, requireUserVerification = false) {
     if (authData.length < 37) return false;
     const rpIdHash = crypto.createHash("sha256").update(rpIdFor(origin)).digest();
     if (!rpIdHash.equals(authData.subarray(0, 32))) return false;
-    return (authData[32] & 0x01) === 0x01;
+    const required = requireUserVerification ? USER_PRESENT | USER_VERIFIED : USER_PRESENT;
+    return (authData[32] & required) === required;
 }
 
 export function verifyAttestation(credential: unknown, challenge: string, origin: string) {
@@ -231,7 +244,7 @@ export async function findCredential(credential: unknown, user_id?: string) {
     });
 }
 
-export async function verifyAssertion(credential: unknown, challenge: string, origin: string, key: SecurityKey) {
+export async function verifyAssertion(credential: unknown, challenge: string, origin: string, key: SecurityKey, requireUserVerification = false) {
     const cred = parseCredential(credential);
     const response = cred?.response;
     if (!response?.clientDataJSON || !response.authenticatorData || !response.signature) return false;
@@ -239,7 +252,7 @@ export async function verifyAssertion(credential: unknown, challenge: string, or
         const clientData = checkClientData(response.clientDataJSON, "webauthn.get", challenge, origin);
         if (!clientData) return false;
         const authData = Buffer.from(response.authenticatorData, "base64url");
-        if (!checkAuthData(authData, origin)) return false;
+        if (!checkAuthData(authData, origin, requireUserVerification)) return false;
         const signed = Buffer.concat([authData, crypto.createHash("sha256").update(clientData).digest()]);
         const publicKey = crypto.createPublicKey(key.public_key);
         const signature = Buffer.from(response.signature, "base64url");
@@ -281,8 +294,23 @@ export async function mfaChallenge(req: Request, user_id: string) {
     return { ticket: signTicket({ typ: "mfa", uid: user_id, ch, origin }), methods };
 }
 
+export const FAILED_CODE_ATTEMPTS = 20;
+export const FAILED_CODE_WINDOW_SECONDS = 15 * 60;
+const GUESSABLE_METHODS = new Set(["totp", "backup", "sms", "password"]);
+const failedCodeKey = (user_id: string) => `${user_id}:failed-mfa-code`;
+
 export async function verifyMfaMethod(user_id: string, type: string, data: unknown, ticket: Ticket) {
     if (ticket.uid !== user_id || (ticket.typ !== "login" && ticket.typ !== "mfa")) return false;
+    if (typeof data === "string" && data.length > 16384) return false;
+    if (!GUESSABLE_METHODS.has(type)) return checkMfaMethod(user_id, type, data, ticket);
+    const attempt = await RateLimit.hit(failedCodeKey(user_id), user_id, FAILED_CODE_ATTEMPTS + 1, FAILED_CODE_WINDOW_SECONDS);
+    if (attempt.hits > FAILED_CODE_ATTEMPTS) return false;
+    if (!(await checkMfaMethod(user_id, type, data, ticket))) return false;
+    await RateLimit.query(`UPDATE rate_limits SET hits = hits - 1 WHERE id = $1 AND hits > 0`, [failedCodeKey(user_id)]);
+    return true;
+}
+
+async function checkMfaMethod(user_id: string, type: string, data: unknown, ticket: Ticket) {
     if (type === "totp" || type === "backup") {
         const user = await User.findOneOrFail({
             where: { id: user_id },
@@ -346,6 +374,15 @@ export async function requireMfa(req: Request, opts: { password?: unknown } = {}
         code: 60003,
         mfa: await mfaChallenge(req, req.user_id),
     });
+}
+
+export async function requireMfaIfEnabled(req: Request) {
+    const user = await User.findOneOrFail({ where: { id: req.user_id }, select: { id: true, mfa_enabled: true } });
+    if (!user.mfa_enabled && !(await SecurityKey.count({ where: { user_id: req.user_id } }))) return;
+    const code = req.body?.code;
+    if (typeof code !== "string" || !code || hasRecentMfa(req)) return requireMfa(req);
+    if (!(await throttledCodeAttempt(req.user_id, () => verifyMfaMethod(req.user_id, user.mfa_enabled ? "totp" : "backup", code, { typ: "mfa", uid: req.user_id }))))
+        throw MfaInvalidCode();
 }
 
 export function issueRecentMfa(res: Response, user_id: string) {
@@ -437,6 +474,13 @@ export async function revokeSessions(user_id: string, except?: string) {
         await Session.delete({ session_id: session.session_id });
     }
     await revokeStaleE2eeDevices(user_id);
+}
+
+export async function restartOtherSessions(req: Request) {
+    const user = await User.findOneOrFail({ where: { id: req.user_id }, select: { id: true, data: true } });
+    await User.update({ id: user.id }, { data: { ...user.data, valid_tokens_since: new Date() } });
+    await revokeSessions(user.id, req.session?.session_id);
+    return (await generateToken(user.id, false, undefined, req.session)) as string;
 }
 
 export const currentToken = (req: Request) => (req.headers.authorization ?? "").replace(/^(Bot|Bearer) /, "");

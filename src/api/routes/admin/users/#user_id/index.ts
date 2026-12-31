@@ -2,14 +2,37 @@ import { assertIdentityNameAllowed } from "@spacebar/util/util/IdentityModeratio
 import { Request, Response, Router } from "express";
 import { HTTPError } from "lambert-server/HTTPError";
 import { route } from "@spacebar/api/middlewares";
-import { Badge, Guild, InstanceBan, Member, Session, User } from "@spacebar/database";
-import { broadcastUserUpdate, Collectibles, CollectibleItemType, emitEvent, emitRequiredAction, handleFile, Rights, UserUpdateEvent, Event } from "@spacebar/util";
+import { Badge, FederatedObject, Guild, InstanceBan, Member, Session, User } from "@spacebar/database";
+import { broadcastUserUpdate, Collectibles, CollectibleItemType, emitEvent, emitRequiredAction, handleFile, Rights, UserUpdateEvent } from "@spacebar/util";
+import type { RightString } from "@spacebar/util";
 import { AccountStandingState, AdminUserUpdateSchema, PrivateUserProjection } from "@spacebar/schemas";
 import { In, Not } from "typeorm";
-import { Pomelo, resolveProfileCollectibles, currentStanding, hasAdminPanelAccess, notifyStandingDrop, syncStaffBadge } from "@spacebar/api/util";
-import { ADMIN_USER_COLUMNS, applyUserTag, pickAdminUser } from "../index";
+import {
+    assertCanViewUser,
+    Pomelo,
+    resolveProfileCollectibles,
+    currentStanding,
+    endUserSessions,
+    hasAdminPanelAccess,
+    listIps,
+    normalizeIp,
+    notifyStandingDrop,
+    syncStaffBadge,
+    withStaffDisabled,
+} from "@spacebar/api/util";
+import { assertShadowUserEditable, SHADOW_USER_LOCAL_FIELDS } from "@spacebar/api/util/utility/federatedAdmin";
+import { ADMIN_USER_COLUMNS, applyUserTag, assertCanManage, pickAdminUser, userTag } from "../index";
 
 const router = Router({ mergeParams: true });
+
+export const ADMIN_USER_FIELD_RIGHTS: Record<string, RightString> = {
+    disabled: "MODERATE_USERS",
+    suspended_until: "MODERATE_USERS",
+    account_standing: "MODERATE_USERS",
+    join_status: "MODERATE_USERS",
+    verified: "SUPPORT_USERS",
+    rights: "OPERATOR",
+};
 
 const loadUser = (id: string) =>
     User.findOneOrFail({
@@ -34,11 +57,12 @@ const loadUser = (id: string) =>
 router.get(
     "/",
     route({
-        right: "MANAGE_USERS",
+        right: "VIEW_USERS",
         spacebarOnly: true,
         description: "Get a user with their servers, session count and instance bans",
     }),
     async (req: Request, res: Response) => {
+        await assertCanViewUser(req, req.params.user_id as string);
         const user = await loadUser(req.params.user_id as string);
 
         const memberships = await Member.find({
@@ -51,7 +75,26 @@ router.get(
                   select: { id: true, name: true, icon: true, owner_id: true },
               })
             : [];
-        const [sessions, bans] = await Promise.all([Session.count({ where: { user_id: user.id } }), InstanceBan.find({ where: { user_id: user.id } })]);
+        const [sessions, bans, registration, federated] = await Promise.all([
+            Session.find({ where: { user_id: user.id }, select: { session_id: true, last_seen_ip: true, last_seen: true, created_at: true } }),
+            InstanceBan.find({ where: { user_id: user.id } }),
+            User.findOne({ where: { id: user.id }, select: { id: true, registration_ip: true } }),
+            user.federated_instance ? FederatedObject.findOne({ where: { local_id: user.id }, select: { local_id: true, canonical: true } }) : null,
+        ]);
+        const registrationIp = normalizeIp(registration?.registration_ip);
+        const seen = new Map<string, { ip: string; sessions: number; last_seen: Date | null; registration: boolean }>();
+        if (registrationIp) seen.set(registrationIp, { ip: registrationIp, sessions: 0, last_seen: user.created_at ?? null, registration: true });
+        for (const session of sessions) {
+            const ip = normalizeIp(session.last_seen_ip);
+            if (!ip) continue;
+            const at = session.last_seen ?? session.created_at ?? null;
+            const entry = seen.get(ip) ?? { ip, sessions: 0, last_seen: null, registration: false };
+            entry.sessions++;
+            if (at && (!entry.last_seen || at > entry.last_seen)) entry.last_seen = at;
+            seen.set(ip, entry);
+        }
+        const accounts = await listIps({ ips: [...seen.keys()], limit: 100, offset: 0 });
+        const byIp = new Map(accounts.ips.map((row) => [row.ip, row]));
 
         res.json({
             ...pickAdminUser(user),
@@ -71,8 +114,17 @@ router.get(
                 icon: g.icon ?? null,
                 owner: g.owner_id === user.id,
             })),
-            session_count: sessions,
-            instance_bans: bans.map((b) => ({ id: b.id, reason: b.reason, created_at: b.created_at })),
+            session_count: sessions.length,
+            registration_ip: registrationIp,
+            ips: [...seen.values()]
+                .sort((a, b) => (b.last_seen?.getTime() ?? 0) - (a.last_seen?.getTime() ?? 0))
+                .map((entry) => ({
+                    ...entry,
+                    accounts: byIp.get(entry.ip)?.accounts ?? 1,
+                    ban_id: byIp.get(entry.ip)?.ban_id ?? null,
+                })),
+            instance_bans: bans.map((b) => ({ id: b.id, reason: b.reason, created_at: b.created_at, spread: b.is_from_other_instance_ban, ip: b.ip_address ?? null })),
+            canonical: federated?.canonical ?? null,
         });
     },
 );
@@ -80,13 +132,16 @@ router.get(
 router.patch(
     "/",
     route({
-        right: "MANAGE_USERS",
+        right: "VIEW_USERS",
         spacebarOnly: true,
         requestBody: "AdminUserUpdateSchema",
-        description: "Edit a user. Changing rights, or editing an operator, requires OPERATOR.",
+        description:
+            "Edit a user. Profile fields need MANAGE_USERS, `disabled`, `suspended_until`, `account_standing` and `join_status` need MODERATE_USERS, `verified` needs SUPPORT_USERS and `rights` needs OPERATOR. Staff at or above your own role can't be edited.",
     }),
     async (req: Request, res: Response) => {
         const body = req.body as AdminUserUpdateSchema;
+        const missing = [...new Set(Object.keys(body).map((field) => ADMIN_USER_FIELD_RIGHTS[field] ?? "MANAGE_USERS"))].filter((right) => !req.rights.has(right));
+        if (missing.length) throw new HTTPError(`You are missing the following rights ${missing.join(", ")}`, 403);
         const user = await loadUser(req.params.user_id as string);
         const callerIsOperator = req.rights.has("OPERATOR");
         const targetIsOperator = new Rights(user.rights).has("OPERATOR");
@@ -94,7 +149,14 @@ router.patch(
         const hadAdminAccess = hasAdminPanelAccess(user.rights);
 
         if (targetIsOperator && !callerIsOperator && !isSelf) throw new HTTPError("Only operators can edit other operators", 403);
+        assertCanManage(req, user);
+        assertShadowUserEditable(
+            user,
+            Object.keys(body).filter((key) => body[key as keyof AdminUserUpdateSchema] !== undefined),
+            SHADOW_USER_LOCAL_FIELDS,
+        );
         if (isSelf && (body.disabled || body.account_standing === AccountStandingState.SUSPENDED)) throw new HTTPError("You can't disable or suspend your own account", 400);
+        if (isSelf && (body.account_standing !== undefined || body.join_status !== undefined)) throw new HTTPError("You can't change your own standing or approval", 403);
 
         // only some columns are loaded, and the entity has class-level defaults (system, mfa_enabled, ...) for the rest,
         // so save() would write those defaults over the real values. Only the columns this request changes get written
@@ -120,6 +182,8 @@ router.patch(
         const standingBefore = body.account_standing !== undefined ? await currentStanding(user.id) : null;
         if (body.account_standing !== undefined) set("account_standing", body.account_standing);
         if (body.tag !== undefined) {
+            if (!callerIsOperator && [body.tag, userTag(user)].some((tag) => tag === "official" || tag === "system"))
+                throw new HTTPError("Only operators can give or remove the official and system tags", 403);
             applyUserTag(user, body.tag);
             changed.add("public_flags").add("flags");
         }
@@ -181,7 +245,16 @@ router.patch(
             set("global_name", body.global_name?.trim() || null);
         }
         if (body.bio !== undefined) set("bio", body.bio);
-        if (body.disabled !== undefined) set("disabled", body.disabled);
+        if (body.disabled !== undefined) {
+            set("disabled", body.disabled);
+            set("flags", withStaffDisabled(user.flags, body.disabled));
+        }
+        if (body.suspended_until !== undefined) {
+            const until = body.suspended_until === null ? null : new Date(body.suspended_until);
+            if (until && (Number.isNaN(until.getTime()) || isSelf)) throw new HTTPError("Choose a valid suspension end, and don't suspend yourself", 400);
+            set("suspended_until", until);
+        }
+        if (body.join_status !== undefined) set("join_status", body.join_status);
         if (body.verified !== undefined) set("verified", body.verified);
         if (body.premium_type !== undefined) {
             if (body.premium_type > 0 && !user.premium_type) set("premium_since", new Date());
@@ -196,22 +269,13 @@ router.patch(
 
         if (changed.size) await User.update({ id: user.id }, Object.fromEntries([...changed].map((key) => [key, user[key] ?? null])));
 
-        if (user.disabled || user.account_standing === AccountStandingState.SUSPENDED) {
-            const sessions = await Session.find({
-                where: { user_id: user.id },
-                select: { session_id: true },
-            });
-            await Session.delete({ user_id: user.id });
-            await Promise.all(
-                sessions.map((session) =>
-                    emitEvent({
-                        session_id: session.session_id,
-                        event: "SB_SESSION_REMOVE",
-                        origin: "Account suspended",
-                    } as Event),
-                ),
-            );
-        }
+        if (
+            user.disabled ||
+            user.account_standing === AccountStandingState.SUSPENDED ||
+            (user.suspended_until && new Date(user.suspended_until).getTime() > Date.now()) ||
+            user.join_status === "rejected"
+        )
+            await endUserSessions([user.id], "Account suspended");
 
         if (standingBefore !== null) await notifyStandingDrop(user.id, standingBefore, await currentStanding(user.id));
 

@@ -1,9 +1,9 @@
 import { assertIdentityNameAllowed } from "@spacebar/util/util/IdentityModeration";
 import { Request, Response, Router } from "express";
 import { HTTPError } from "lambert-server/HTTPError";
-import { verifyToken } from "node-2fa";
 import { route } from "@spacebar/api/middlewares";
-import { Application, User } from "@spacebar/database";
+import { requireMfaIfEnabled, revokeSessions } from "@spacebar/api/util";
+import { Application } from "@spacebar/database";
 import { DiscordApiErrors, FieldErrors, broadcastUserUpdate, createAppBotUser, generateToken, handleFile } from "@spacebar/util";
 import { BotModifySchema } from "@spacebar/schemas";
 
@@ -24,10 +24,11 @@ router.post(
     async (req: Request, res: Response) => {
         const app = await Application.findOneOrFail({
             where: { id: req.params.application_id as string },
-            relations: { owner: true },
+            relations: { owner: true, bot: true },
         });
 
         if (app.owner.id != req.user_id) throw DiscordApiErrors.ACTION_NOT_AUTHORIZED_ON_APPLICATION;
+        if (app.bot) throw new HTTPError("This application already has a bot", 400);
 
         const user = await createAppBotUser(app, req);
 
@@ -54,19 +55,16 @@ router.post(
             where: { id: req.params.application_id as string },
             relations: { bot: true },
         });
-        const owner = await User.findOneOrFail({
-            where: { id: app.owner_id },
-            select: { id: true, totp_secret: true },
-        });
 
         if (!app.bot) throw DiscordApiErrors.OAUTH2_APPLICATION_BOT_ABSENT;
-        if (owner.id != req.user_id) throw DiscordApiErrors.ACTION_NOT_AUTHORIZED_ON_APPLICATION;
+        if (app.owner_id != req.user_id) throw DiscordApiErrors.ACTION_NOT_AUTHORIZED_ON_APPLICATION;
 
-        if (owner.totp_secret && (!req.body.code || !verifyToken(owner.totp_secret, req.body.code))) throw new HTTPError(req.t("auth:login.INVALID_TOTP_CODE"), 60008);
+        await requireMfaIfEnabled(req);
 
         app.bot.data = { hash: undefined, valid_tokens_since: new Date() };
 
         await app.bot.save();
+        await revokeSessions(app.bot.id);
 
         const token = await generateToken(app.bot.id);
 

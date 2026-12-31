@@ -3,9 +3,14 @@ import { IsNull, LessThan } from "typeorm";
 import { route } from "@spacebar/api/middlewares";
 import { AuditLog, Guild, Member } from "@spacebar/database";
 import { AuditLogEvents } from "@spacebar/schemas";
-import { Snowflake } from "@spacebar/util";
+import { emitEvent, Snowflake } from "@spacebar/util";
 
 const router = Router({ mergeParams: true });
+
+const pruneDays = (value: unknown) => {
+    const days = Number.parseInt(String(value ?? 7), 10);
+    return Number.isNaN(days) ? 7 : Math.min(30, Math.max(1, days));
+};
 
 //Returns all inactive members, respecting role hierarchy
 const inactiveMembers = async (guild_id: string, user_id: string, days: number, roles: string[] = []) => {
@@ -55,6 +60,7 @@ const inactiveMembers = async (guild_id: string, user_id: string, days: number, 
 router.get(
     "/",
     route({
+        permission: "KICK_MEMBERS",
         responses: {
             "200": {
                 body: "GuildPruneResponse",
@@ -62,7 +68,7 @@ router.get(
         },
     }),
     async (req: Request, res: Response) => {
-        const days = parseInt(req.query.days as string);
+        const days = pruneDays(req.query.days);
 
         let roles = req.query.include_roles ?? [];
         if (typeof roles === "string") roles = roles.split(",");
@@ -70,6 +76,35 @@ router.get(
         const members = await inactiveMembers(req.params.guild_id as string, req.user_id, days, roles as string[]);
 
         res.send({ pruned: members.length });
+    },
+);
+
+router.get(
+    "/v2",
+    route({
+        permission: "KICK_MEMBERS",
+        responses: {
+            204: {},
+        },
+    }),
+    async (req: Request, res: Response) => {
+        const { guild_id } = req.params as { [key: string]: string };
+        const days = pruneDays(req.query.days);
+        const include_roles = [req.query.include_roles ?? []]
+            .flat()
+            .flatMap((role) => String(role).split(","))
+            .filter(Boolean);
+        const members = await inactiveMembers(guild_id, req.user_id, days, include_roles);
+
+        await emitEvent({
+            event: "GUILD_PRUNE_UPDATE",
+            user_id: req.user_id,
+            data: {
+                guild_id,
+                prune: { is_preview: true, is_finished: true, days, prune_count: members.length, include_roles },
+            },
+        });
+        res.sendStatus(204);
     },
 );
 
@@ -88,7 +123,7 @@ router.post(
         },
     }),
     async (req: Request, res: Response) => {
-        const days = parseInt(req.body.days ?? req.query.days ?? 7);
+        const days = pruneDays(req.body.days ?? req.query.days);
 
         let roles = req.body.include_roles ?? req.query.include_roles ?? [];
         if (typeof roles === "string") roles = roles.split(",");

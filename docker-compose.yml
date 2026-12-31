@@ -51,8 +51,16 @@ services:
       WRTC_PUBLIC_IP: ${WRTC_PUBLIC_IP:?set WRTC_PUBLIC_IP in .env}
       WRTC_PORT: ${WRTC_PORT:-50000}
       PION_SFU_VERBOSE: ${PION_SFU_VERBOSE:-}
+      TURN_SECRET: ${TURN_SECRET:-}
+      TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
+      TURN_PORT: ${TURN_PORT:-3478}
+      TURN_RELAY_PORT_MIN: ${TURN_RELAY_PORT_MIN:-49160}
+      TURN_RELAY_PORT_MAX: ${TURN_RELAY_PORT_MAX:-49200}
     ports:
       - "${WRTC_PORT:-50000}:${WRTC_PORT:-50000}/udp"
+      - "${TURN_PORT:-3478}:${TURN_PORT:-3478}/udp"
+      - "${TURN_PORT:-3478}:${TURN_PORT:-3478}/tcp"
+      - "${TURN_RELAY_PORT_MIN:-49160}-${TURN_RELAY_PORT_MAX:-49200}:${TURN_RELAY_PORT_MIN:-49160}-${TURN_RELAY_PORT_MAX:-49200}/udp"
     volumes:
       - sfu:/run/sfu
     healthcheck:
@@ -61,6 +69,32 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  warp:
+    image: caomingjun/warp:2026.7.1377.0-2.12.0
+    restart: unless-stopped
+    device_cgroup_rules:
+      - "c 10:200 rwm"
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - MKNOD
+      - AUDIT_WRITE
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    environment:
+      WARP_SLEEP: 2
+      WARP_LICENSE_KEY: ${WARP_LICENSE_KEY:-}
+    volumes:
+      - warp:/var/lib/cloudflare-warp
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 5 --socks5-hostname 127.0.0.1:1080 https://cloudflare.com/cdn-cgi/trace | grep -q warp=on"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   server:
     <<: *server
@@ -71,16 +105,22 @@ services:
         condition: service_healthy
       sfu:
         condition: service_healthy
+      warp:
+        condition: service_healthy
       client:
         condition: service_completed_successfully
     environment:
       DATABASE: postgres://${POSTGRES_USER:-fosscord}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fosscord}
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      PUBLIC_FETCH_PROXY: ${PUBLIC_FETCH_PROXY:-socks5://warp:1080}
       INSTANCE_NAME: ${INSTANCE_NAME:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       WRTC_PUBLIC_IP: ${WRTC_PUBLIC_IP}
       WRTC_PORT_MIN: ${WRTC_PORT:-50000}
       WRTC_PORT_MAX: ${WRTC_PORT:-50000}
+      TURN_SECRET: ${TURN_SECRET:-}
+      TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
+      TURN_PORT: ${TURN_PORT:-3478}
       CAP_INSTANCE_URL: ${CAP_INSTANCE_URL:-}
       CAP_SITE_KEY: ${CAP_SITE_KEY:-}
       CAP_SECRET_KEY: ${CAP_SECRET_KEY:-}
@@ -156,6 +196,8 @@ volumes:
     name: ${MEOWCORD_VOLUME_PREFIX:-fosscord}_client
   sfu:
     name: ${MEOWCORD_VOLUME_PREFIX:-fosscord}_sfu
+  warp:
+    name: ${MEOWCORD_VOLUME_PREFIX:-fosscord}_warp
   caddy_data:
     name: ${MEOWCORD_VOLUME_PREFIX:-fosscord}_caddy_data
   caddy_config:

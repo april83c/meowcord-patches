@@ -1,9 +1,7 @@
 import { Request, Response, Router } from "express";
-import { HTTPError } from "lambert-server/HTTPError";
-import { verifyToken } from "node-2fa";
 import { route } from "@spacebar/api/middlewares";
-import { hashClientSecret, randomOAuth2Token } from "@spacebar/api/util";
-import { Application, User } from "@spacebar/database";
+import { hashClientSecret, randomOAuth2Token, requireMfaIfEnabled } from "@spacebar/api/util";
+import { Application } from "@spacebar/database";
 import { DiscordApiErrors } from "@spacebar/util";
 
 const router: Router = Router({ mergeParams: true });
@@ -24,11 +22,7 @@ router.post(
             select: { id: true, owner_id: true },
         });
         if (app.owner_id !== req.user_id) throw DiscordApiErrors.ACTION_NOT_AUTHORIZED_ON_APPLICATION;
-        const owner = await User.findOneOrFail({
-            where: { id: app.owner_id },
-            select: { id: true, totp_secret: true },
-        });
-        if (owner.totp_secret && (!req.body?.code || !verifyToken(owner.totp_secret, req.body.code))) throw new HTTPError(req.t("auth:login.INVALID_TOTP_CODE"), 60008);
+        await requireMfaIfEnabled(req);
         const secret = randomOAuth2Token();
         await Application.update({ id: app.id }, { client_secret_hash: hashClientSecret(secret) });
         res.json({ secret });

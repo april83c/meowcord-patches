@@ -2,24 +2,19 @@ import { Payload, WebSocket } from "@spacebar/gateway";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { JSONReplacer, JSONStringify } from "@spacebar/util";
-import { boundedDispatchPush, bufferForResume, rememberDispatch, resolveSocket } from "./SessionResume";
+import { JSONStringify } from "@spacebar/util";
+import { boundedDispatchPush, bufferForResume, notePayloadSize, rememberDispatch, resolveSocket } from "./SessionResume";
 import { filterBotDispatch } from "./GatewayIntents";
-import * as erlpack from "harmony-erlpack";
+import { packEtf } from "./Etf";
 
-// don't care
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const recurseJsonReplace = (json: any) => {
-    for (const key in json) {
-        // eslint-disable-next-line no-prototype-builtins
-        if (!Object.hasOwn(json, key)) continue;
+const serializedData = new WeakMap<object, string>();
 
-        json[key] = JSONReplacer.call(json, key, json[key]);
-
-        if (typeof json[key] == "object" && json[key] !== null) json[key] = recurseJsonReplace(json[key]);
-    }
-    return json;
-};
+export function serializePayload(data: Payload) {
+    if (data.op !== 0 || typeof data.t !== "string" || typeof data.s !== "number" || typeof data.d !== "object" || data.d === null) return JSONStringify(data);
+    let d = serializedData.get(data.d);
+    if (d === undefined) serializedData.set(data.d, (d = JSONStringify(data.d)));
+    return `{"op":0,"t":${JSON.stringify(data.t)},"d":${d},"s":${data.s}}`;
+}
 
 export async function Send(target: WebSocket, data: Payload, guildId?: string) {
     const socket = resolveSocket(target);
@@ -33,6 +28,8 @@ export async function Send(target: WebSocket, data: Payload, guildId?: string) {
         }
         return;
     }
+    const json = serializePayload(data);
+    notePayloadSize(data, Buffer.byteLength(json));
     if (socket.readyState !== 1 && data.op === 0 && bufferForResume(socket, data)) return;
     rememberDispatch(socket, data);
     if (process.env.WS_VERBOSE) console.log(`[Websocket] Outgoing message: ${JSON.stringify(data)}`);
@@ -46,24 +43,12 @@ export async function Send(target: WebSocket, data: Payload, guildId?: string) {
         await fs.writeFile(path.join("dump", id, `${Date.now()}.out.json`), JSON.stringify(data, null, 2));
     }
 
-    let buffer: Buffer | string;
-    if (socket.encoding === "etf" && erlpack) {
-        // Erlpack doesn't like Date objects, encodes them as {}
-        data = recurseJsonReplace(data);
-        buffer = Buffer.from(erlpack.pack(data));
-    }
-    // TODO: encode circular object
-    else if (socket.encoding === "json") buffer = JSONStringify(data);
-    else return;
+    if (socket.encoding !== "json" && socket.encoding !== "etf") return;
+    let buffer: Buffer | string = json;
+    if (socket.encoding === "etf") buffer = packEtf(JSON.parse(buffer));
 
-    // TODO: compression
-    if (socket.compress === "zlib-stream") {
-        buffer = socket.deflate!.process(buffer) as Buffer;
-    } else if (socket.compress === "zstd-stream") {
-        if (typeof buffer === "string") buffer = Buffer.from(buffer as string);
-
-        buffer = socket.zstdEncoder!.encodeSync(buffer as Buffer);
-    }
+    if (socket.compress === "zlib-stream") buffer = socket.deflate!.process(buffer) as Buffer;
+    else if (socket.compress === "zstd-stream") buffer = socket.zstdEncoder!.process(buffer);
 
     return new Promise((res) => {
         if (socket.readyState === 1 && socket.bufferedAmount + (typeof buffer === "string" ? Buffer.byteLength(buffer) : buffer.byteLength) > 32 * 1024 * 1024) {

@@ -1,7 +1,8 @@
 import { isSqlite } from "@spacebar/database/Sql";
+import { enforceNameAutomod } from "../utility/instanceAutomod";
 import { ProcessLifecycle } from "../../../util/util/ProcessLifecycle";
 import { In } from "typeorm";
-import { Channel, Member, Message, ThreadMember, ThreadMemberFlags } from "@spacebar/database";
+import { AuditLog, Channel, Member, Message, ThreadMember, ThreadMemberFlags } from "@spacebar/database";
 import {
     ChannelFlags,
     DiscordApiErrors,
@@ -14,7 +15,7 @@ import {
     ThreadMembersUpdateEvent,
     ThreadUpdatEvent,
 } from "@spacebar/util";
-import { ChannelType } from "@spacebar/schemas";
+import { AuditLogEvents, ChannelType } from "@spacebar/schemas";
 import { HTTPError } from "lambert-server/HTTPError";
 
 export const THREAD_TYPES = [ChannelType.GUILD_NEWS_THREAD, ChannelType.GUILD_PUBLIC_THREAD, ChannelType.GUILD_PRIVATE_THREAD];
@@ -23,6 +24,18 @@ export const AUTO_ARCHIVE_DURATION_ERROR = {
     code: "BASE_TYPE_CHOICES",
     message: "Value must be one of {60, 1440, 4320, 10080}.",
 };
+
+export const threadAuditState = (channel: Channel) => ({
+    name: channel.name,
+    type: channel.type,
+    archived: channel.thread_metadata?.archived,
+    locked: channel.thread_metadata?.locked,
+    auto_archive_duration: channel.thread_metadata?.auto_archive_duration,
+    invitable: channel.thread_metadata?.invitable,
+    rate_limit_per_user: channel.rate_limit_per_user,
+    flags: channel.flags,
+    applied_tags: channel.applied_tags,
+});
 
 export interface CreateThreadOptions {
     parent: Channel;
@@ -34,6 +47,7 @@ export interface CreateThreadOptions {
     rate_limit_per_user?: number;
     invitable?: boolean;
     applied_tags?: string[];
+    reason?: string | string[];
 }
 
 export async function createThread(opts: CreateThreadOptions) {
@@ -47,6 +61,7 @@ export async function createThread(opts: CreateThreadOptions) {
     if (opts.auto_archive_duration != null && !AUTO_ARCHIVE_DURATIONS.includes(Number(opts.auto_archive_duration)))
         throw FieldErrors({ auto_archive_duration: AUTO_ARCHIVE_DURATION_ERROR });
     for (const character of InvisibleCharacters) if (name === character) throw new HTTPError("Thread name cannot include invalid characters", 400);
+    await enforceNameAutomod({ user_id, name, field: "name", source: "thread_name", guild_id: parent.guild_id, channel_id: parent.id });
 
     if (parent.threadOnly()) {
         if (type !== ChannelType.GUILD_PUBLIC_THREAD) throw DiscordApiErrors.CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE;
@@ -100,6 +115,15 @@ export async function createThread(opts: CreateThreadOptions) {
         muted: false,
         flags: ThreadMemberFlags.HAS_INTERACTED,
     }).save();
+
+    await AuditLog.log({
+        guild_id: thread.guild_id!,
+        user_id,
+        action_type: AuditLogEvents.THREAD_CREATE,
+        target_id: thread.id,
+        changes: AuditLog.diff({}, threadAuditState(thread), AuditLog.threadKeys),
+        reason: opts.reason,
+    });
 
     if (parent.threadOnly()) {
         parent.last_message_id = thread.id;
@@ -166,7 +190,8 @@ export async function onThreadMessage(thread: Channel, user_id: string, mentione
     const candidates = [...new Set(mentioned_ids)].filter((id) => id !== user_id);
     if (!candidates.length || !thread.guild_id || !thread.parent_id) return;
     if (thread.isPrivateThread() && !thread.thread_metadata?.invitable && thread.owner_id !== user_id) {
-        if (!(await getPermission(user_id, thread.guild_id, thread.parent_id)).has("MANAGE_THREADS")) return;
+        const permission = await getPermission(user_id, thread.guild_id, thread.parent_id);
+        if (!permission.has("MANAGE_THREADS") || !permission.mfaSatisfied("MANAGE_THREADS")) return;
     }
     const members = await Member.find({
         where: { guild_id: thread.guild_id, id: In(candidates) },
@@ -183,30 +208,53 @@ let stopping = false;
 let workerTimer: NodeJS.Timeout | undefined;
 let archiving: Promise<void> | undefined;
 
-export function archiveInactiveThreads() {
+export function archiveInactiveThreads(until = Infinity) {
     if (stopping) return archiving ?? Promise.resolve();
     if (archiving) return archiving;
-    archiving = archiveInactiveThreadsOnce().finally(() => {
+    archiving = archiveInactiveThreadsOnce(until).finally(() => {
         archiving = undefined;
     });
     return archiving;
 }
 
-async function archiveInactiveThreadsOnce() {
-    const threads = await Channel.createQueryBuilder("channel")
-        .where("channel.type IN (:...types)", { types: THREAD_TYPES })
-        .andWhere(isSqlite() ? "channel.thread_metadata ->> 'archived' = 0" : "(channel.thread_metadata ->> 'archived')::boolean = false")
-        .getMany();
+const ARCHIVE_SCAN_BATCH = 500;
+const activeThreadClause = (alias: string) => (isSqlite() ? `${alias}thread_metadata ->> 'archived' = 0` : `(${alias}thread_metadata ->> 'archived')::boolean = false`);
+
+async function archiveInactiveThreadsOnce(until: number) {
     const now = Date.now();
-    for (const thread of threads) {
-        if (stopping) break;
-        const meta = thread.thread_metadata!;
-        if (thread.flags & Number(ChannelFlags.FLAGS.PINNED)) continue;
-        const lastMessage = thread.last_message_id ? Snowflake.deconstruct(thread.last_message_id).timestamp : 0;
-        const lastActivity = Math.max(lastMessage, new Date(meta.archive_timestamp).getTime(), new Date(meta.create_timestamp ?? 0).getTime());
-        if (now - lastActivity < (meta.auto_archive_duration || 4320) * 60_000) continue;
-        await setThreadArchived(thread, true);
-        await emitThreadUpdate(thread);
+    let after: string | undefined;
+    for (;;) {
+        if (stopping || Date.now() >= until) return;
+        const query = Channel.createQueryBuilder("channel")
+            .select(["channel.id", "channel.flags", "channel.last_message_id", "channel.thread_metadata"])
+            .where("channel.type IN (:...types)", { types: THREAD_TYPES })
+            .andWhere(activeThreadClause("channel."));
+        if (after) query.andWhere("channel.id > :after", { after });
+        const page = await query.orderBy("channel.id", "ASC").limit(ARCHIVE_SCAN_BATCH).getMany();
+        for (const candidate of page) {
+            if (stopping || Date.now() >= until) return;
+            const meta = candidate.thread_metadata!;
+            if (candidate.flags & Number(ChannelFlags.FLAGS.PINNED)) continue;
+            const lastMessage = candidate.last_message_id ? Snowflake.deconstruct(candidate.last_message_id).timestamp : 0;
+            const lastActivity = Math.max(lastMessage, new Date(meta.archive_timestamp).getTime(), new Date(meta.create_timestamp ?? 0).getTime());
+            if (now - lastActivity < (meta.auto_archive_duration || 4320) * 60_000) continue;
+            const thread = await Channel.findOne({ where: { id: candidate.id } });
+            if (!thread?.thread_metadata || thread.thread_metadata.archived) continue;
+            const metadata = { ...thread.thread_metadata, archived: true, archive_timestamp: new Date().toISOString() };
+            const flags = thread.flags & ~Number(ChannelFlags.FLAGS.PINNED);
+            const claimed = await Channel.createQueryBuilder()
+                .update(Channel)
+                .set({ thread_metadata: metadata, flags })
+                .where("id = :id", { id: thread.id })
+                .andWhere(activeThreadClause(""))
+                .execute();
+            if (!claimed.affected) continue;
+            thread.thread_metadata = metadata;
+            thread.flags = flags;
+            await emitThreadUpdate(thread);
+        }
+        if (page.length < ARCHIVE_SCAN_BATCH) return;
+        after = page.at(-1)!.id;
     }
 }
 

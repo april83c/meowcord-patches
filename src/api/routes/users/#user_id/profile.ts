@@ -1,14 +1,15 @@
 import { Request, Response, Router } from "express";
 import { In } from "typeorm";
 import { route } from "@spacebar/api/middlewares";
-import { authenticatorTypes, profileMetadata, resolveProfileCollectibles } from "@spacebar/api/util";
+import { authenticatorTypes, ensureStaffBadge, profileMetadata, resolveProfileCollectibles, STAFF_BADGE_ID } from "@spacebar/api/util";
 import { Badge, Member, Relationship, User } from "@spacebar/database";
-import { broadcastUserUpdate, Config, DiscordApiErrors, emitEvent, FieldErrors, handleFile, UserUpdateEvent } from "@spacebar/util";
+import { broadcastUserUpdate, Config, DiscordApiErrors, emitEvent, FieldErrors, handleFile, instanceName, loadStaffRoles, staffBadgeRole, UserUpdateEvent } from "@spacebar/util";
 import { PartialConnectedAccountResponse, PrivateUserProjection, PublicUserProjection, RelationshipType, UserProfileModifySchema } from "@spacebar/schemas";
 
 import { prideBadges } from "@spacebar/api/util/utility/prideBadges";
 
 import { isSubscriptionBadge } from "@spacebar/api/util/utility/profile";
+import { arrangeBadges, badgeSettings } from "@spacebar/api/util/utility/badgeSettings";
 
 import { profileApplication } from "@spacebar/api/util/handlers/Application";
 
@@ -43,6 +44,7 @@ router.get("/", route({ responses: { 200: { body: "UserProfileResponse" } } }), 
             "connected_accounts.visibility",
         ])
         .addSelect("user.pride_badges")
+        .addSelect("user.account_preferences")
         .leftJoinAndSelect("user.avatar_decoration", "avatar_decoration")
         .where("user.id = :user_id", { user_id })
         .getOneOrFail();
@@ -97,7 +99,13 @@ router.get("/", route({ responses: { 200: { body: "UserProfileResponse" } } }), 
         : null;
 
     const badges = [];
-    if (user.badge_ids?.length) badges.push(...(await Badge.find({ where: { id: In(user.badge_ids) } })));
+    const badgeIds = (user.badge_ids ?? []).filter((id) => !user.federated_instance || id !== STAFF_BADGE_ID);
+    if (badgeIds.length) badges.push(...(await Badge.find({ where: { id: In(badgeIds) } })));
+    const badgeRole = user.federated_instance || user.badge_ids?.includes(STAFF_BADGE_ID) ? null : staffBadgeRole(user.id, await loadStaffRoles());
+    if (badgeRole) {
+        const staffBadge = await ensureStaffBadge();
+        badges.unshift(Badge.create({ id: `staff-role-${badgeRole.id}`, description: `${instanceName()} ${badgeRole.name}`, icon: staffBadge.icon, link: staffBadge.link }));
+    }
 
     badges.push(...prideBadges(user.pride_badges));
 
@@ -119,7 +127,10 @@ router.get("/", route({ responses: { 200: { body: "UserProfileResponse" } } }), 
         premium_guild_since: null,
         profile_themes_experiment_bucket: 4,
         user_profile: profileMetadata(user),
-        badges: badges.filter((badge) => !isSubscriptionBadge(badge)),
+        badges: arrangeBadges(
+            badges.filter((badge) => !isSubscriptionBadge(badge)),
+            badgeSettings(user),
+        ).visible,
         guild_badges: [],
         widgets: user.profile_widgets ?? [],
         legacy_username: null,

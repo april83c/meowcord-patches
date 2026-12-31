@@ -1,76 +1,106 @@
 # Admin dashboard
 
-The dashboard is served at `/admin/` and needs an account with the operator right. [setup.md](../self-hosting/setup.md#operator-account) explains how to grant it. It has pages for profiles, servers, the shop, sticker packs, badges, games, announcements, reports, status, moderation, security, site settings and performance.
+The dashboard is at `/admin`. Operators see every page, and [setup.md](../self-hosting/setup.md#operator-account) explains how to grant the operator right. Other staff see only the pages, fields and buttons their rights allow. [admin-api-coverage.md](../development/admin-api-coverage.md) maps which API operations the dashboard covers.
 
-## Navigation and editors
+## Pages
 
-Navigation is grouped and searchable with Command+K or Ctrl+K. Editors open in drawers that contain focus, protect unsaved changes and have mobile layouts. Leaving a page cancels its pending requests.
+| Group            | Page                   | Needs             | What it controls                                                                                    |
+| ---------------- | ---------------------- | ----------------- | --------------------------------------------------------------------------------------------------- |
+| Instance         | Overview               | any staff right   | Counts and activity charts.                                                                         |
+| Instance         | Site settings          | `OPERATOR`        | Instance configuration, see [Site settings](#site-settings).                                        |
+| Instance         | Official inbox         | `OPERATOR`        | Direct messages to and from the official account.                                                   |
+| Instance         | Announcements          | `OPERATOR`        | Encrypted announcements from the official account, see [announcements.md](announcements.md).        |
+| Instance         | Federation             | `OPERATOR`        | Peers, blocks and federated servers, see [federation.md](federation.md).                            |
+| People & servers | Users & profiles       | `VIEW_USERS`      | Accounts, addresses and IP bans.                                                                    |
+| People & servers | Instance invites       | `VIEW_USERS`      | Signup invites and invite trees, see [invites.md](invites.md).                                      |
+| People & servers | Servers                | `MANAGE_GUILDS`   | Servers, their channels and roles.                                                                  |
+| People & servers | Reports                | `VIEW_MODERATION` | Reports people sent from the client.                                                                |
+| People & servers | Automod                | `VIEW_MODERATION` | Instance automod, see [automod.md](automod.md).                                                     |
+| Staff            | Staff roles            | `MANAGE_STAFF`    | Staff roles and who holds them.                                                                     |
+| Staff            | Audit log              | `VIEW_AUDIT_LOG`  | Every staff action.                                                                                 |
+| Customization    | Shop & collectibles    | `OPERATOR`        | Shop packs and items. Every price is 0.                                                             |
+| Customization    | Sticker packs          | `OPERATOR`        | The sticker packs every account gets.                                                               |
+| Customization    | Profile badges         | `OPERATOR`        | Custom badges, which staff then give out from the user drawer.                                      |
+| Customization    | Experiments            | `OPERATOR`        | Discord client experiments for some or all users, which take effect after a reload.                 |
+| Customization    | Games                  | `OPERATOR`        | Games added to the built-in list people pick from.                                                  |
+| Operations       | Performance            | `OPERATOR`        | This process's uptime, memory, event loop delay, database state, latency, errors and rate limiting. |
+| Operations       | Status page            | `OPERATOR`        | Components, incidents and maintenance on the public `/status` page.                                 |
+| Operations       | System & compatibility | `OPERATOR`        | The bundled client and its patch check, link previews, voice and the Shop catalog.                  |
 
-Each form records its edit version before a request. A successful save clears the dirty state only when no later edit happened, so later text, checkbox, multiselect and file drafts stay protected. User and server editors refresh only while their original form is still connected, visible and clean, and a save that finishes after its drawer closed does not reopen it. At most three notifications show at once, and pointer events pass through them.
+Lists show 50 rows a page. The Users and Servers pages take a cursor, `after` in the admin API, and every other admin list refuses an `offset` past 10,000. The sidebar lists only the pages your rights open, and a link to any other page names the right it needs. Command+K or Ctrl+K searches pages, people, servers and IP addresses.
 
-Closing a drawer restores focus to the control that opened it when that control is still connected, visible, enabled and outside inert content. Otherwise focus moves to dashboard search, or to the login field after sign-out. Cancelling the unsaved-edit confirmation leaves the drawer open. Dismissal restores both body overflow axes and their CSS priorities.
+## Staff roles
 
-Returning to sign-in, for example after the session expires, cancels pending page reads, clears cached identity and view content and closes stale drawers even when they have unsaved edits. The Users and Servers lists keep their existing rows while refreshing and after a failed refresh, and Retry fetches the current query.
+A staff role is a named set of instance rights with a position, a color and a badge switch. An account's rights are its own `rights` plus the rights of every role it holds, and a role can never carry `OPERATOR`. The first start seeds these roles, which operators can rename, edit, reorder or delete on the Staff roles page:
 
-## Profiles and accounts
+| Role            | Position | Rights                                                                                                    | Badge |
+| --------------- | -------- | --------------------------------------------------------------------------------------------------------- | ----- |
+| Admin           | 4        | `MANAGE_USERS`, `MANAGE_GUILDS`, `MANAGE_MESSAGES`, `MANAGE_STAFF`, `VIEW_AUDIT_LOG` and everything below | yes   |
+| Moderator       | 3        | `MODERATE_USERS`, `VIEW_MODERATION`, `VIEW_USERS`, `MANAGE_MESSAGES`                                      | yes   |
+| Support         | 2        | `SUPPORT_USERS`, `VIEW_USERS`, `VIEW_MODERATION`, `RESEND_VERIFICATION_EMAIL`                             | yes   |
+| Read-only audit | 1        | `VIEW_AUDIT_LOG`, `VIEW_MODERATION`                                                                       | no    |
 
-Profile controls cover usernames, display names, pronouns, bios, uploaded avatars and banners, profile colors, badges, instance rights, decorations, nameplates, effects and frames. Cosmetic selectors search local packs and render at most 100 matching options while keeping the current selection. Profile changes reach observers through the public user projection, so an open friend profile shows a changed banner.
+| Right             | Allows                                                                                                        |
+| ----------------- | ------------------------------------------------------------------------------------------------------------- |
+| `MANAGE_USERS`    | Everything the next four rights allow, plus profile edits, account deletion, automod settings and instance invites. |
+| `VIEW_USERS`      | Search and open accounts, and list addresses, badges, the shop catalog and instance invites.                  |
+| `MODERATE_USERS`  | Violations, suspensions, disabling, IP bans, report decisions, automod actions, join requests and raids. Includes `VIEW_MODERATION`. |
+| `VIEW_MODERATION` | Read reports, violations, IP bans and the Automod page.                                                       |
+| `SUPPORT_USERS`   | Password reset links, turning off two-factor authentication, signing out sessions, marking an email verified. |
+| `MANAGE_STAFF`    | Create, edit, reorder, delete and assign staff roles.                                                         |
+| `VIEW_AUDIT_LOG`  | Read the audit log.                                                                                           |
 
-With `MANAGE_USERS`, operators can also manage another user's pride badges, profile widget layout and client preferences. These routes keep the operator-target protection, the badge catalog validation and the widget eligibility rules. Every change writes a customization history entry with the actor, the target, the section and the changed field names, without raw preference values or secrets. Pride badge and widget changes commit together with their history entry. Preference writes keep the existing legacy and protobuf mutation flow and append the history entry after saving, so those two are not one transaction yet.
+Staff can't act on an account at or above their own level, which is their highest role position, and can't assign or move a role to it or above or give a role a right they don't have. They also can't open that account's page, sessions, two factor methods, invites, standing, staff roles, settings, widgets or pride badges, though the user search still lists it. Operators are above every role. A role with the badge switch on shows a staff badge on its members' profiles.
 
-Admin user responses use an explicit projection that leaves out password hashes, session tokens, OAuth tokens, MFA secrets, private encryption keys, sealed backups and recovery codes. MFA reports only whether an authenticator is set up. Password-reset links are a separate explicit operator action.
+## Audit log
 
-[admin-api-coverage.md](../development/admin-api-coverage.md) maps which API operations the dashboard covers.
+The server logs every successful staff action, with the actor, the target, the action and the request body with secrets removed. The Audit log page filters by staff member, target, area, action and time, and the user drawer lists the staff actions taken on that account.
 
-## Servers, channels and roles
+## Overview
 
-Server controls cover artwork, descriptions, locale, verification and content filtering, notifications, premium tier, NSFW and AFK settings and feature flags. "Manage channels and roles" edits channel names, topics, categories and slow mode, and role names, colors and permission bits. It also creates categories, text, voice and community channels and roles, with validated permissions and the instance limits. Lists report truncation above 1,000 resources.
+The Overview page shows counts of accounts, servers, messages, people online and open reports, with their change against the previous period, and activity charts over 24 hours, 7, 30 or 90 days. The reports and automod charts need `VIEW_MODERATION`, and the federation and upload charts need `OPERATOR`.
 
-## Shop
+## Users
 
-The catalog editors manage custom packs and items and local overrides for mirrored packs. The compact catalog response is serialized once per snapshot and supports private conditional ETags. Prices are always zero.
+The Users page has tabs for local accounts, accounts from other instances, IP addresses and IP bans, and can filter to suspended accounts, accounts waiting for approval and accounts with a join reason. The user drawer edits the account, its profile and cosmetics, rights, standing, violations, sessions, two-factor authentication, staff roles and invites, and each field needs the right listed above for it. The dashboard never shows password hashes, tokens, two-factor secrets, encryption keys or recovery codes.
 
-- Mirrored packs can get local names, summaries, order, banners and logos. The overrides sit on top of the local catalog and leave the vendor item metadata intact. Uploaded artwork is served locally. Reset restores the original metadata and artwork URLs and removes the local banner and logo files, without changing the pack's visibility. A hidden built-in category leaves the shop but keeps product lookup and equipped decorations working.
-- Custom items can change position or move to another custom pack and keep their ID, artwork and settings. Equal positions and creation times sort by numeric ID.
-- Names and summaries are trimmed. Blank names, fractional positions, invalid artwork, unknown palettes, excessive effect durations and excessive frame overflow return 400.
-- Frame uploads prepare every new layer before deleting an old one, and a refused upload removes the layers it already accepted.
-- Deleting a custom item or pack clears its avatar decoration, nameplate, profile effect and profile frame from global and server profiles in the same transaction. Deleted IDs are recorded in `store_item_deletions`, and PostgreSQL guards stop later profile writes from restoring them. Artwork removal starts only after the transaction commits.
+### Removing spam accounts
 
-## Sticker packs
+Select rows, or select the whole page and then every account that matches the search, up to the newest 5,000. The bar above the list then disables or deletes them. Disabling signs the accounts out and can also delete their messages, which needs `MANAGE_MESSAGES`. Deleting needs `MANAGE_USERS`, removes their messages, DMs and memberships, and hands each owned server to the member with the highest role. Your own account and accounts at or above your level are skipped.
 
-The Sticker packs page manages the packs every account gets in the sticker picker, below the stickers of its servers. Packs imported from Discord and packs made on the instance are in one list and are edited the same way. [stickers.md](../self-hosting/stickers.md) covers importing Discord's catalog and its artwork. The routes are under `/api/v9/admin/sticker-packs` and need the operator right.
+### Users and servers from other instances
 
-- A pack has a name, a description, an order number, a cover sticker and a "Show in the picker" switch. Packs sort by order number, lowest first, then by ID, oldest first. A new pack gets 0, so it comes after the imported packs until it gets a lower number.
-- Hiding a pack takes it out of the picker. Messages that used its stickers keep them and the artwork stays served. Deleting a pack deletes its stickers and their artwork and removes those stickers from the messages that used them, so hide a pack to retire it.
-- A pack without stickers stays out of the picker.
-- "Add stickers" takes one or more PNG, APNG, GIF, WebP or Lottie JSON files of at most 4 MiB each, and each file becomes a sticker named after it. Other formats, such as JPEG, return 400. A Lottie file returns 400 when it names an address outside the file or an image it does not embed.
-- A sticker has a name of 2 to 30 characters, a description of up to 100 characters, search words of up to 200 characters and an order number inside its pack. It can move to another pack and keeps its ID and artwork. Its artwork can be replaced, and browsers that already loaded the old artwork keep it for up to 6 hours.
-- Moving or deleting the cover sticker of a pack resets the cover to the first sticker.
-- The checkboxes in the list hide, show or delete several packs at once.
-- A pack holds up to 200 stickers and an instance up to 500 packs.
-- Lottie stickers show a placeholder in the dashboard, because it has no Lottie player. The client plays them.
-- An open client fetches the packs again after an hour and picks up new and edited packs then. A hidden or deleted pack stays in an open client until it reloads.
-- While `externalRequests.discordStickerPacks` is on, an instance with no packs at all imports Discord's catalog again. Hide the imported packs instead of deleting every pack, or turn that setting off first.
+This instance stores the people its users meet on other instances as shadow users named `name@instance`, and the servers they join there as mirror servers. The Users and Servers pages list them in Other instances tabs with read-only drawers. Staff can disable, suspend, sign out, resolve violations of or delete a shadow user, and delete a mirror server. A deleted shadow user comes back the next time they talk to someone here, so block them on the Federation page instead.
 
-## Slowmode
+## IP addresses and bans
 
-Sends in a slowmode channel serialize per user and channel across processes with a PostgreSQL transaction advisory lock. The send rechecks the cooldown and saves the message, read state, member and channel pointers and a successful-send marker in one short transaction. A failed send rolls these back and uses no cooldown. The marker expires after six hours, the longest channel slowmode, and the current channel setting decides how much cooldown remains. Deleting the last message does not reset the cooldown.
+The user drawer lists the address an account registered from and the last address of each session, with how many accounts share each one. The IP addresses tab lists addresses with the most accounts first, and opening one can remove all its accounts and ban the address. The IP bans tab lists and lifts bans.
 
-Slowmode applies to owners, administrators and members with Manage messages, Manage channels or Bypass slowmode. Turning on `limits.channel.allowSlowmodeBypass` in Site settings restores those permission exemptions. Edits and webhook messages do not use the cooldown. A rejected send returns HTTP 429 with code 20016 and `retry_after` in seconds, and the client shows its countdown and keeps the draft.
+- Registration from a banned address gets HTTP 403. Sign-in checks the address after the password, so staff can still sign in from it.
+- A banned account that signs in from a new browser bans that browser one step further, and a spread ban expires after 7 days. Lifting a ban lifts the bans it spread.
+- Address and browser bans never catch staff.
+- Private, loopback and Cloudflare addresses, and your own address, can't be banned. Users from other instances arrive on loopback, so address bans never catch them.
 
-## Performance
+## Reports
 
-The Performance page needs the operator right. It reports this process's uptime, memory, event-loop delay, database connectivity, mean route latency, request counts, 5xx errors and rate limiting. These are process-lifetime numbers, not distributed telemetry or per-route percentiles. Overview counts refresh every 30 seconds, and the revision is read once at startup.
+The Reports page lists reports newest first, filtered by status or reported user. A second report about the same thing updates the open one, and message reports save the 15 messages before and the 10 after the reported one. The report drawer shows other open reports about the same message or user and can close them all. [e2ee.md](e2ee.md#reporting-encrypted-messages) covers reports from encrypted conversations, and [automod.md](automod.md#federation) covers "Automod on another instance" reports.
 
-## Where settings live
+## Servers
 
-Site settings expose user, guild, message and channel limits, default server features and the external request policy. Feature pages describe the settings they own:
+The server drawer edits a server's settings, levels, premium tier and feature flags, and its channels and roles within the instance limits.
 
-- [signup.md](signup.md) for Cap mode and registration policy,
-- [identity-moderation.md](identity-moderation.md) for blocked identity words,
-- [loading-screen.md](loading-screen.md) for loading tips and the loading SVG,
-- [announcements.md](announcements.md) for encrypted announcements,
-- [e2ee.md](e2ee.md) for encryption rate limits,
-- [external-services.md](../self-hosting/external-services.md) for GIF search and other outbound requests.
+The Members section lists members 50 at a time by user ID. Search matches an exact user ID or part of a username, display name or nickname. Opening a member sets their nickname and roles, times them out for 60 seconds to 28 days or ends a timeout, removes them from the server, or bans them and optionally deletes their messages from the last hour, day or 7 days. The Bans section lists bans the same way with the reason and who banned them, and lifts a ban. The Invites section creates an invite to a text, voice, announcement, stage or forum channel that expires after 30 minutes to 7 days or never and allows 1 to 100 uses or any number, lists every invite newest first with its uses, expiry and creator, and revokes invites. The vanity link stays in the server's own settings. The Emoji, stickers and sounds section lists up to 1,000 of each, renames an emoji with 2 to 32 letters, numbers or underscores, edits a sticker's name, description and tags, edits a soundboard sound's name, volume and emoji and plays it, and deletes any of them with its file. Emoji that an integration manages are read only. Uploading stays in the client. Each change writes a staff audit entry and an entry in the server's own audit log with the reason you give. Staff can't change members who are staff at or above their own level, can't time out or remove the server owner, and can't time out members whose roles grant Administrator, because Administrator ignores timeouts. Every route needs `MANAGE_GUILDS`.
 
-Third-party integrations need `externalRequests.thirdParty`, and configured provider keys alone do not bypass it. A missing collectibles snapshot does not trigger a GitHub download. Operators who set `COLLECTIBLES_EXTERNAL_REFRESH=true` and a source URL still get remote catalog refresh; that environment switch is separate from the dashboard policy. Everything else is in the configuration file described in [deploy.md](../self-hosting/deploy.md#configuration-file).
+## Shop and sticker packs
+
+The Shop page manages custom packs and items, and renames, reorders or restyles mirrored packs, with Reset to restore the originals. Deleting a custom item removes it from every profile.
+
+The Sticker packs page holds packs imported from Discord, as [setup.md](../self-hosting/setup.md#standard-stickers) describes, and packs made on the instance. Stickers are PNG, APNG, GIF, WebP or Lottie JSON files of up to 4 MiB with names of 2 to 30 characters. A pack holds up to 200 stickers and an instance up to 500 packs, and open clients pick up new and edited packs within an hour and hidden or deleted packs when they reload. Deleting a pack also removes its stickers from old messages, so hide a pack to retire it. While `externalRequests.discordStickerPacks` is on, an instance with no packs imports Discord's catalog again.
+
+## Site settings
+
+Site settings holds the instance configuration, and everything it doesn't show is in the configuration file described in [setup.md](../self-hosting/setup.md#configuration-file). [signup.md](signup.md), [invites.md](invites.md), [automod.md](automod.md), [homepage.md](homepage.md) and [external-services.md](../self-hosting/external-services.md) describe their own settings.
+
+The Client addresses card sets how the server finds a visitor's address for rate limits, bans and the address caps. Address header sets `security.forwardedFor`. Automatic, the blank value, and `X-Forwarded-For` both read `X-Forwarded-For` from trusted proxies and `CF-Connecting-IP` from Cloudflare. The other choices are `CF-Connecting-IP`, `True-Client-IP`, `X-Real-IP` and `Fly-Client-IP`. Trusted proxies sets `security.trustedProxies`, a comma separated list of addresses, CIDR ranges or the names `loopback`, `linklocal` and `uniquelocal`, which is all three names when blank and takes effect after a restart. Under Docker, `scripts/docker-configure.js` resets the header to `X-Forwarded-For` and the proxies to `TRUSTED_PROXIES` on every start, so set the proxies in `.env` there.
+
+Slowmode applies to everyone, server owners and moderators included, unless `limits.channel.allowSlowmodeBypass` is on.

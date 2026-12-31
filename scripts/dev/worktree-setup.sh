@@ -47,6 +47,7 @@ PORT=$port
 WRTC_WS_PORT=$((port + 1000))
 NODE_ENV=development
 CONFIG_PATH=$PWD/config.json
+PUBLIC_FETCH_PROXY=direct
 ENV
 sfu_bin=""
 if command -v go >/dev/null && (cd extra/pion-sfu && go build -o pion-sfu .); then
@@ -64,6 +65,8 @@ cat > config.json <<JSON
   "api": { "endpointPublic": "http://localhost:$port/api/v9" },
   "cdn": { "endpointPublic": "http://localhost:$port/", "endpointPrivate": "http://localhost:$port/" },
   "gateway": { "endpointPublic": "ws://localhost:$port/" },
+  "security": { "captcha": { "blockAutomatedBrowsers": false } },
+  "federation": { "announce": false },
   "limits": {
     "rate": {
       "routes": {

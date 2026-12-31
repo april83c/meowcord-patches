@@ -1,8 +1,8 @@
 import { Request, Response, Router } from "express";
 import { route } from "@spacebar/api/middlewares";
 import { AuditLog, Channel, Guild, Tag } from "@spacebar/database";
-import { ChannelCreateEvent, ChannelUpdateEvent, Config, DiscordApiErrors, emitEvent, FieldErrors } from "@spacebar/util";
-import { THREAD_TYPES } from "@spacebar/api/util";
+import { ChannelCreateEvent, ChannelUpdateEvent, Config, DiscordApiErrors, emitEvent, FieldErrors, getPermission } from "@spacebar/util";
+import { assertOverwriteChanges, enforceNameAutomod, THREAD_TYPES } from "@spacebar/api/util";
 import { AuditLogEvents, GuildChannelCreateSchema, ChannelReorderSchema, ChannelType } from "@spacebar/schemas";
 import { In, Not } from "typeorm";
 
@@ -19,6 +19,7 @@ router.get(
     }),
     async (req: Request, res: Response) => {
         const { guild_id } = req.params as { [key: string]: string };
+        await getPermission(req.user_id, guild_id);
         const [channels, guild] = await Promise.all([
             Channel.find({
                 where: {
@@ -70,6 +71,7 @@ router.post(
                 },
             });
 
+        await enforceNameAutomod({ user_id: req.user_id, name: body.name, field: "name", source: "channel_name", guild_id });
         if (body.type === ChannelType.GUILD_NEWS || body.type === ChannelType.GUILD_STAGE_VOICE) {
             const { features } = await Guild.findOneOrFail({
                 where: { id: guild_id },
@@ -90,6 +92,7 @@ router.post(
             }
         }
 
+        if (body.permission_overwrites) assertOverwriteChanges(req.permission!, [], body.permission_overwrites, false);
         const { available_tags, ...fields } = body;
         if (available_tags && available_tags.length > 20)
             throw FieldErrors({
@@ -170,6 +173,7 @@ router.patch(
                 const parent = opt.parent_id ? byId.get(opt.parent_id) : null;
                 if (opt.parent_id && parent?.type !== ChannelType.GUILD_CATEGORY) throw DiscordApiErrors.UNKNOWN_CHANNEL;
                 if (channel.type === ChannelType.GUILD_CATEGORY && parent) throw DiscordApiErrors.CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE;
+                if (opt.lock_permissions && parent) assertOverwriteChanges(req.permission!, channel.permission_overwrites, parent.permission_overwrites ?? [], true);
                 channel.parent_id = parent?.id ?? null;
                 if (opt.lock_permissions && parent) channel.permission_overwrites = parent.permission_overwrites;
                 changedParent.add(channel.id);

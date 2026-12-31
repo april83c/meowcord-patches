@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chromiumPath } from "../util/chromium.cjs";
 
 const require = createRequire(`${homedir()}/.cache/fosscord-tools/`);
 const { chromium } = require("playwright-core");
@@ -12,7 +13,7 @@ const flag = (name, fallback) => {
     return i === -1 ? fallback : args[i + 1];
 };
 const port = flag("port", process.env.PORT || "3001");
-const executablePath = flag("browser");
+const executablePath = flag("browser") || chromiumPath();
 const serverLog = flag("server-log");
 const shots = flag("shots");
 const origin = `http://fosscord.localhost:${port}`;
@@ -36,7 +37,7 @@ const fixture = `${process.env.TMPDIR || "/tmp"}/everyday-flow-${suffix}.txt`;
 writeFileSync(fixture, "everyday flow upload\n");
 
 const browser = await chromium.launch({
-    ...(executablePath ? { executablePath } : { channel: "chrome" }),
+    executablePath,
     headless: true,
     args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required"],
 });
@@ -149,6 +150,11 @@ for (const [name, user] of Object.entries(users))
         await inputs.nth(0).fill(user.display);
         await inputs.nth(1).fill(user.username);
         await inputs.nth(2).fill(user.password);
+        const cap = page.locator("cap-widget");
+        if (await cap.count()) {
+            await cap.click();
+            await page.locator("#fosscord-cap-status", { hasText: "Verified" }).waitFor({ timeout: 90_000 });
+        }
         await page.getByRole("button", { name: "Create Account" }).click();
         await page.waitForURL(/\/channels\/@me/, { timeout: 30_000 });
         await page.locator("[role=dialog] [aria-label=Close]").first().waitFor({ timeout: 20_000 });
@@ -261,7 +267,7 @@ await step("thread", async () => {
     await send(A, "thread starter");
     await A.waitForURL(/\/threads\/\d+/);
     await B.getByText("1 Message").click();
-    await B.getByText("thread starter", { exact: true }).waitFor();
+    await B.getByText("thread starter", { exact: true }).last().waitFor();
     await send(B, "bob in thread");
     await sleep(3000);
     const threadId = A.url().split("/").pop();

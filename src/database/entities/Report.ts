@@ -17,12 +17,28 @@ export interface ReportSnapshot {
     embeds?: number;
     sent_at?: string;
     name?: string;
+    encrypted?: { verified: boolean; reason?: string; files?: string[] };
+    guild_name?: string;
+    context?: ReportContextMessage[];
+}
+
+export interface ReportContextMessage {
+    id: string;
+    type?: number;
+    author?: ReportSnapshot["author"];
+    content: string;
+    sent_at?: string;
+    files: number;
+    embeds: number;
+    encrypted?: { verified: boolean };
+    after: boolean;
 }
 
 @Entity({
     name: "reports",
 })
 @Index("IDX_reports_status_created_at", ["status", "created_at"])
+@Index("IDX_reports_resolved_at", ["resolved_at"])
 export class Report extends BaseClass {
     @Column()
     type: string;

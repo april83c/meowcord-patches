@@ -1,7 +1,17 @@
 import { Request, Response, Router } from "express";
 import { Not } from "typeorm";
 import { route } from "@spacebar/api/middlewares";
-import { AUTO_ARCHIVE_DURATION_ERROR, AUTO_ARCHIVE_DURATIONS, emitThreadUpdate, purgeDeletedChannels, sendMessage, setThreadArchived } from "@spacebar/api/util";
+import {
+    assertOverwriteChanges,
+    AUTO_ARCHIVE_DURATION_ERROR,
+    AUTO_ARCHIVE_DURATIONS,
+    emitThreadUpdate,
+    enforceNameAutomod,
+    purgeDeletedChannels,
+    sendMessage,
+    setThreadArchived,
+    threadAuditState,
+} from "@spacebar/api/util";
 import { AuditLog, Channel, Guild, Recipient, Tag, ThreadMember, VoiceChannels } from "@spacebar/database";
 import {
     ChannelDeleteEvent,
@@ -49,6 +59,7 @@ router.get(
                 is_spam: false,
                 is_message_request: !!recipient?.message_request_timestamp,
                 is_message_request_timestamp: recipient?.message_request_timestamp?.toISOString() ?? null,
+                ...(channel.type === ChannelType.GROUP_DM && { blocked_user_warning_dismissed: !!recipient?.blocked_user_warning_dismissed }),
             });
         }
         if (!channel.guild_id) return res.send(channel.toJSON());
@@ -177,18 +188,6 @@ router.delete(
 
 const THREAD_FIELDS = ["archived", "locked", "auto_archive_duration", "invitable"] as const;
 
-const threadAuditState = (channel: Channel) => ({
-    name: channel.name,
-    type: channel.type,
-    archived: channel.thread_metadata?.archived,
-    locked: channel.thread_metadata?.locked,
-    auto_archive_duration: channel.thread_metadata?.auto_archive_duration,
-    invitable: channel.thread_metadata?.invitable,
-    rate_limit_per_user: channel.rate_limit_per_user,
-    flags: channel.flags,
-    applied_tags: channel.applied_tags,
-});
-
 router.patch(
     "/",
     route({
@@ -212,6 +211,15 @@ router.patch(
             relations: { available_tags: true },
         });
 
+        if (payload.name != null)
+            await enforceNameAutomod({
+                user_id: req.user_id,
+                name: payload.name,
+                field: "name",
+                source: channel.isThread() ? "thread_name" : "channel_name",
+                guild_id: channel.guild_id,
+                channel_id: channel.id,
+            });
         const channelLimits = Config.get().limits.channel;
         const errors: ErrorList = {};
         const maxName = channel.isThread() ? 100 : channelLimits.maxName;
@@ -230,18 +238,18 @@ router.patch(
             const meta = channel.thread_metadata!;
             const perms = req.permission!;
             const isOwner = channel.owner_id === req.user_id;
-            const manage = perms.has("MANAGE_THREADS");
+            const manage = () => perms.hasWithMfa("MANAGE_THREADS");
             const unarchiveOnly = Object.keys(payload).every((k) => k === "archived" || k === "locked") && payload.archived === false;
 
             if (payload.permission_overwrites) throw DiscordApiErrors.CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE;
-            if (meta.archived && payload.archived !== false && !manage) throw DiscordApiErrors.CANNOT_EDIT_ARCHIVED_THREAD;
-            if (meta.archived && meta.locked && payload.archived === false && !manage) throw DiscordApiErrors.THREAD_IS_LOCKED;
-            if (!manage && !isOwner && !(unarchiveOnly && (await ThreadMember.existsBy({ id: channel.id, user_id: req.user_id })))) throw DiscordApiErrors.MISSING_PERMISSIONS;
+            if (meta.archived && payload.archived !== false && !manage()) throw DiscordApiErrors.CANNOT_EDIT_ARCHIVED_THREAD;
+            if (meta.archived && meta.locked && payload.archived === false && !manage()) throw DiscordApiErrors.THREAD_IS_LOCKED;
+            if (!isOwner && !(unarchiveOnly && (await ThreadMember.existsBy({ id: channel.id, user_id: req.user_id }))) && !manage()) throw DiscordApiErrors.MISSING_PERMISSIONS;
             const changesRate = payload.rate_limit_per_user !== undefined && (payload.rate_limit_per_user || 0) !== (channel.rate_limit_per_user || 0);
             const changesFlags = payload.flags !== undefined && payload.flags !== channel.flags;
             const changesInvitable = payload.invitable !== undefined && payload.invitable !== (meta.invitable ?? true);
-            if (!manage && (changesRate || changesFlags || (changesInvitable && !isOwner))) throw DiscordApiErrors.MISSING_PERMISSIONS;
-            if (!manage && payload.locked !== undefined && payload.locked !== !!meta.locked) throw DiscordApiErrors.MISSING_PERMISSIONS;
+            if ((changesRate || changesFlags || (changesInvitable && !isOwner)) && !manage()) throw DiscordApiErrors.MISSING_PERMISSIONS;
+            if (payload.locked !== undefined && payload.locked !== !!meta.locked && !manage()) throw DiscordApiErrors.MISSING_PERMISSIONS;
 
             const changes: {
                 name?: string;
@@ -321,8 +329,25 @@ router.patch(
         }
 
         req.permission!.hasThrow("MANAGE_CHANNELS");
+        if (payload.permission_overwrites) assertOverwriteChanges(req.permission!, channel.permission_overwrites, payload.permission_overwrites, true);
         for (const key of THREAD_FIELDS) delete payload[key];
         delete payload.applied_tags;
+        delete payload.application_id;
+        if (payload.flags !== undefined) payload.flags = ChannelFlags.settable(channel.flags, payload.flags, ChannelFlags.USER_SETTABLE);
+        if (payload.parent_id && payload.parent_id !== channel.parent_id) {
+            if (!channel.guild_id || channel.type === ChannelType.GUILD_CATEGORY) throw DiscordApiErrors.CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE;
+            const parent = await Channel.findOne({ where: { id: payload.parent_id, guild_id: channel.guild_id }, select: { id: true, type: true } });
+            if (parent?.type !== ChannelType.GUILD_CATEGORY) throw DiscordApiErrors.UNKNOWN_CHANNEL;
+        }
+
+        if (payload.owner !== undefined) {
+            if (channel.type !== ChannelType.GROUP_DM) throw DiscordApiErrors.CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE;
+            if (channel.owner_id !== req.user_id) throw DiscordApiErrors.MISSING_PERMISSIONS;
+            if (!(await Recipient.exists({ where: { channel_id, user_id: payload.owner } }))) throw DiscordApiErrors.INVALID_RECIPIENT;
+            channel.owner_id = payload.owner;
+            await Channel.update({ id: channel_id }, { owner_id: payload.owner });
+            delete payload.owner;
+        }
 
         if (payload.available_tags) {
             if (!channel.isForum()) throw DiscordApiErrors.CANNOT_EXECUTE_ON_THIS_CHANNEL_TYPE;

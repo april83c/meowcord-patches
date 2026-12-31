@@ -12,6 +12,7 @@ import { Config } from "./Config";
 import { OrmUtils } from "@spacebar/util";
 import { clearInterval, setInterval } from "node:timers";
 import { ProcessLifecycle } from "@spacebar/util/util/ProcessLifecycle";
+import { isStaffAccount, loadStaffRoles } from "./StaffRoles";
 
 /// Change history:
 /// 1 - Initial version with HS256
@@ -58,6 +59,8 @@ export const checkToken = (
         relations?: string[]; // TODO: clean up
         ipAddress?: string;
         fingerprint?: string;
+        federationRelay?: boolean;
+        propagateBans?: boolean;
     },
 ): Promise<UserTokenData> =>
     new Promise((resolve, reject) => {
@@ -78,7 +81,23 @@ export const checkToken = (
             const [user, session, banned] = await Promise.all([
                 User.findOne({
                     where: { id: decoded.id },
-                    select: OrmUtils.keysToObject([...(opts?.select || []), "id", "bot", "disabled", "deleted", "account_standing", "rights", "data", "flags", "verified"]), // TODO: clean up
+                    select: OrmUtils.keysToObject([
+                        ...(opts?.select || []),
+                        "id",
+                        "bot",
+                        "disabled",
+                        "deleted",
+                        "account_standing",
+                        "suspended_until",
+                        "join_status",
+                        "rights",
+                        "data",
+                        "flags",
+                        "verified",
+                        "mfa_enabled",
+                        "federated_instance",
+                        "created_at",
+                    ]), // TODO: clean up
                     relations: !opts?.relations ? undefined : OrmUtils.keysToObject(opts.relations), // TODO: clean up
                 }),
                 decoded.did ? Session.findOne({ where: { session_id: decoded.did, user_id: decoded.id } }) : undefined,
@@ -94,6 +113,11 @@ export const checkToken = (
                 return rejectAndLog(reject, 401, "User not found");
             }
 
+            if (!!user.federated_instance !== (!!opts?.federationRelay && (decoded as { fed?: number }).fed === 1)) {
+                logAuth("validateUser rejected: federation relay tokens only work for shadow users through the relay");
+                return rejectAndLog(reject, 401, "Invalid Token");
+            }
+
             if (decoded.did && !session) {
                 logAuth("validateUser rejected: Session revoked");
                 return rejectAndLog(reject, 401, "Invalid Token");
@@ -105,7 +129,7 @@ export const checkToken = (
                 return rejectAndLog(reject, 401, "Invalid Token");
             }
 
-            if (user.disabled || user.account_standing === AccountStandingState.SUSPENDED) {
+            if (isSignInBlocked(user)) {
                 logAuth("validateUser rejected: User disabled");
                 return rejectAndLog(reject, 401, "User disabled");
             }
@@ -115,14 +139,7 @@ export const checkToken = (
                 return rejectAndLog(reject, 401, "User not found");
             }
 
-            const banReasons = banned
-                ? await InstanceBan.findInstanceBans({
-                      userId: user.id,
-                      ipAddress: opts?.ipAddress,
-                      fingerprint: opts?.fingerprint,
-                      propagateBan: true,
-                  })
-                : [];
+            const banReasons = banned ? await InstanceBan.findInstanceBans({ ...(await banLookup(user, opts)), propagateBan: opts?.propagateBans ?? true }) : [];
             if (banReasons.length > 0) {
                 logAuth("validateUser rejected: User banned for reasons: " + banReasons.join(", "));
                 return rejectAndLog(reject, 418, "Invalid Token");
@@ -198,11 +215,23 @@ export const checkToken = (
         });
     });
 
+export const isSignInBlocked = (user: Pick<User, "disabled" | "account_standing" | "suspended_until" | "join_status">) =>
+    !!user.disabled ||
+    user.account_standing === AccountStandingState.SUSPENDED ||
+    (!!user.suspended_until && new Date(user.suspended_until).getTime() > Date.now()) ||
+    user.join_status === "pending" ||
+    user.join_status === "rejected";
+
 export const hashOAuth2Token = (token: string) => crypto.createHash("sha256").update(token).digest("base64url");
 
 export const isOAuth2AccessToken = (authorization: string) => /^Bearer [A-Za-z0-9_-]{20,}$/.test(authorization);
 
-export async function checkOAuth2Token(authorization: string, opts?: { ipAddress?: string; fingerprint?: string }): Promise<UserTokenData> {
+async function banLookup(user: User, opts?: { ipAddress?: string; fingerprint?: string; federationRelay?: boolean }) {
+    if (opts?.federationRelay || user.federated_instance || isStaffAccount(user, await loadStaffRoles())) return { userId: user.id };
+    return { userId: user.id, ipAddress: opts?.ipAddress, fingerprint: opts?.fingerprint };
+}
+
+export async function checkOAuth2Token(authorization: string, opts?: { ipAddress?: string; fingerprint?: string; propagateBans?: boolean }): Promise<UserTokenData> {
     const token = await OAuth2Token.findOne({
         where: {
             access_token_hash: hashOAuth2Token(authorization.slice("Bearer ".length)),
@@ -211,7 +240,9 @@ export async function checkOAuth2Token(authorization: string, opts?: { ipAddress
         relations: { user: true },
     });
     const user = token?.user;
-    if (!token || !user || user.disabled || user.deleted || user.account_standing === AccountStandingState.SUSPENDED) throw new HTTPError("Invalid Token", 401);
+    const standing = user && (await User.findOne({ where: { id: user.id }, select: { id: true, suspended_until: true, join_status: true } }));
+    if (!token || !user || !standing || user.deleted || isSignInBlocked({ ...standing, disabled: user.disabled, account_standing: user.account_standing }))
+        throw new HTTPError("Invalid Token", 401);
     if (
         await InstanceBan.hasInstanceBans({
             userId: user.id,
@@ -219,12 +250,7 @@ export async function checkOAuth2Token(authorization: string, opts?: { ipAddress
             fingerprint: opts?.fingerprint,
         })
     ) {
-        const banReasons = await InstanceBan.findInstanceBans({
-            userId: user.id,
-            ipAddress: opts?.ipAddress,
-            fingerprint: opts?.fingerprint,
-            propagateBan: true,
-        });
+        const banReasons = await InstanceBan.findInstanceBans({ ...(await banLookup(user, opts)), propagateBan: opts?.propagateBans ?? true });
         if (banReasons.length > 0) throw new HTTPError("Invalid Token", 418);
     }
     return {
@@ -258,6 +284,32 @@ const compactTokenSecret = () => {
     }
     return compactSecret;
 };
+
+let relaySecretKeypair: KeyObject | undefined;
+let relaySecret: string;
+export const federationRelaySecret = () => {
+    const privateKey = JwtKeypairManager.keypair.privateKey;
+    if (relaySecretKeypair !== privateKey) {
+        relaySecret = crypto
+            .createHash("sha256")
+            .update("federation-relay")
+            .update(privateKey.export({ format: "pem", type: "sec1" }))
+            .digest("base64url");
+        relaySecretKeypair = privateKey;
+    }
+    return relaySecret;
+};
+
+const federationTokens = new Map<string, { token: string; until: number }>();
+export function generateFederationToken(id: string) {
+    const cached = federationTokens.get(id);
+    if (cached && cached.until > Date.now()) return cached.token;
+    const iat = Math.floor(Date.now() / 1000);
+    const token = jwt.sign({ id, iat, exp: iat + 300, ver: CurrentTokenFormatVersion, fed: 1 }, JwtKeypairManager.keypair.privateKey, { algorithm: "ES512" });
+    if (federationTokens.size > 5000) federationTokens.clear();
+    federationTokens.set(id, { token, until: Date.now() + 240_000 });
+    return token;
+}
 
 async function assertNotSuspended(id: string) {
     const user = await User.findOneOrFail({
@@ -367,7 +419,12 @@ export class JwtKeypairManager {
             let privateKey: crypto.KeyObject;
             let publicKey: crypto.KeyObject;
 
-            if (existsSync("jwt.key") && existsSync("jwt.key.pub")) {
+            const { JWT_PRIVATE_KEY, JWT_PUBLIC_KEY } = process.env;
+            const fromEnvironment = !!(JWT_PRIVATE_KEY && JWT_PUBLIC_KEY);
+            if (JWT_PRIVATE_KEY && JWT_PUBLIC_KEY) {
+                privateKey = crypto.createPrivateKey(JWT_PRIVATE_KEY);
+                publicKey = crypto.createPublicKey(JWT_PUBLIC_KEY);
+            } else if (existsSync("jwt.key") && existsSync("jwt.key.pub")) {
                 const [loadedPrivateKey, loadedPublicKey] = await Promise.all([fs.readFile("jwt.key"), fs.readFile("jwt.key.pub")]);
 
                 privateKey = crypto.createPrivateKey(loadedPrivateKey);
@@ -392,7 +449,8 @@ export class JwtKeypairManager {
 
             ProcessLifecycle.eventEmitter.once("shutdownRequested", () => this.stopAdmission());
             ProcessLifecycle.eventEmitter.once("stopping", () => this.close());
-            if (!ProcessLifecycle.shutdownRequested && !this.stopping) this.filesystemCheckInterval = setInterval(() => this.runDeletionCheck(), 60_000).unref();
+            if (!fromEnvironment && !ProcessLifecycle.shutdownRequested && !this.stopping)
+                this.filesystemCheckInterval = setInterval(() => this.runDeletionCheck(), 60_000).unref();
         } catch (e) {
             console.error(`[JwtKeypairManager] Initialization failed:`, e);
             throw e;

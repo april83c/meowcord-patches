@@ -1,7 +1,7 @@
 import { assertIdentityNameAllowed } from "@spacebar/util/util/IdentityModeration";
 import { Request, Response, Router } from "express";
 import { route } from "@spacebar/api/middlewares";
-import { profileMetadata, resolveProfileCollectibles } from "@spacebar/api/util";
+import { assertOutranks, noteRightsBypass, profileMetadata, resolveProfileCollectibles } from "@spacebar/api/util";
 import { Member } from "@spacebar/database";
 import { Config, emitEvent, FieldErrors, getPermission, getRights, GuildMemberUpdateEvent, handleFile, Permissions } from "@spacebar/util";
 import { MemberChangeProfileSchema } from "@spacebar/schemas";
@@ -38,8 +38,10 @@ router.patch(
             if (Object.keys(body).length !== 1 || !body.nick) {
                 const rights = await getRights(req.user_id);
                 rights.hasThrow("MANAGE_USERS");
+                await noteRightsBypass(req, "MANAGE_USERS", member_id);
             } else {
                 permission.hasThrow(Permissions.FLAGS.MANAGE_NICKNAMES);
+                await assertOutranks(guild_id, req.user_id, member_id);
             }
         }
 
@@ -62,7 +64,7 @@ router.patch(
             });
 
         if (body.nick !== undefined) {
-            assertIdentityNameAllowed(body.nick, "nick");
+            assertIdentityNameAllowed(body.nick, "nick", { user_id: req.user_id, guild_id: req.params.guild_id as string });
             Object.assign(member, { nick: body.nick || null });
         }
         if (body.bio !== undefined) member.bio = body.bio ?? "";

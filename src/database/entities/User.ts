@@ -1,9 +1,12 @@
 import { assertIdentityNameAllowed } from "@spacebar/util/util/IdentityModeration";
+import { assertMaxLength, UserFieldCaps } from "@spacebar/util/util/UserFieldCaps";
+import { readAvatarCornerRadius, withAvatarCornerRadius } from "@spacebar/util/util/AvatarCornerRadius";
 import { Request } from "express";
-import { AfterLoad, Column, Entity, FindOptionsWhere, ILike, Index, JoinColumn, ManyToOne, OneToMany, OneToOne } from "typeorm";
+import { AfterLoad, Column, Entity, FindOptionsWhere, ILike, Index, IsNull, JoinColumn, ManyToOne, OneToMany, OneToOne } from "typeorm";
 import { Config, Email, FieldErrors, Snowflake } from "@spacebar/util";
 import { Stopwatch, trimSpecial, Random } from "@spacebar/extensions";
 import { BaseClass } from "./BaseClass";
+import { sqlReturning } from "../Sql";
 import { AvatarDecoration } from "./AvatarDecoration";
 import { Channel } from "./Channel";
 import { ConnectedAccount } from "./ConnectedAccount";
@@ -30,10 +33,14 @@ import {
 } from "@spacebar/schemas";
 import { JsonNumber } from "@spacebar/util/util/Decorators";
 
+export type JoinStatus = "pending" | "approved" | "rejected";
+
 export interface AccountPreferences {
     consents?: Record<string, boolean>;
     email_categories?: Record<string, boolean>;
     email_settings_initialized?: boolean;
+    notification_flags?: number;
+    badge_settings?: { display_order?: string[]; hidden_badges?: string[] };
     harvest?: HarvestRecord;
 }
 
@@ -153,6 +160,15 @@ export class User extends BaseClass {
     @Column({ type: "int", nullable: true })
     account_standing?: number | null;
 
+    @Column({ type: "timestamptz", nullable: true, select: false })
+    suspended_until?: Date | null;
+
+    @Column({ type: "text", nullable: true, select: false })
+    join_reason?: string | null;
+
+    @Column({ type: "varchar", nullable: true, select: false })
+    join_status?: JoinStatus | null;
+
     @Column({ nullable: true, select: false })
     email?: string; // email of the user
 
@@ -215,6 +231,10 @@ export class User extends BaseClass {
     @Column({ type: "varchar", array: true, select: false })
     fingerprints: string[] = []; // array of fingerprints -> used to prevent multiple accounts
 
+    @Index("IDX_users_registration_ip")
+    @Column({ type: String, nullable: true, select: false })
+    registration_ip?: string | null;
+
     @OneToOne(() => UserSettings, {
         cascade: true,
         orphanedRowAction: "delete",
@@ -262,6 +282,9 @@ export class User extends BaseClass {
     @Column({ type: "jsonb", nullable: true })
     profile_widgets?: ProfileWidget[] | null;
 
+    @Column({ type: "int", nullable: true })
+    avatar_corner_radius?: number | null;
+
     @JoinColumn({
         name: "avatar_decoration_id",
         foreignKeyConstraintName: "FK_user_avatar_decoration_id",
@@ -271,6 +294,12 @@ export class User extends BaseClass {
 
     @Column({ type: "int8", nullable: true })
     avatar_decoration_id?: string;
+
+    @Column({ type: "varchar", nullable: true })
+    federated_instance?: string | null;
+
+    @Column({ type: "jsonb", nullable: true, select: false })
+    remote_badges?: { id: string; kind: string; description: string; pride_flag?: string; icon?: string }[] | null;
 
     @AfterLoad()
     applyPremiumDefaults() {
@@ -309,7 +338,7 @@ export class User extends BaseClass {
 
         if (this.avatar_decoration) (<PublicUser>user).avatar_decoration_data = this.avatar_decoration.toJSON();
 
-        return user as PublicUser;
+        return withAvatarCornerRadius(user, this.avatar_corner_radius) as PublicUser;
     }
 
     toPartialUser(): PartialUser {
@@ -333,6 +362,7 @@ export class User extends BaseClass {
             banner: this.banner,
             accent_color: this.accent_color,
             public_flags: Number(this.public_flags),
+            ...(readAvatarCornerRadius(this.avatar_corner_radius) !== null && { avatar_corner_radius: this.avatar_corner_radius }),
         } satisfies PartialUser;
     }
 
@@ -348,7 +378,40 @@ export class User extends BaseClass {
         user.nsfw_allowed = true;
         user.age_verification_status = 3;
 
-        return user as UserPrivate;
+        return withAvatarCornerRadius(user, this.avatar_corner_radius, true) as UserPrivate;
+    }
+
+    static async setAccountPreferences(id: string, values: Partial<AccountPreferences>) {
+        const entries = Object.entries(values).filter(([, value]) => value !== undefined);
+        if (!entries.length) return;
+        if (User.getRepository().manager.connection.options.type === "postgres") {
+            await User.query(`UPDATE users SET account_preferences = COALESCE(account_preferences, '{}'::jsonb) || $1::jsonb WHERE id = $2`, [
+                JSON.stringify(Object.fromEntries(entries)),
+                id,
+            ]);
+            return;
+        }
+        await User.query(`UPDATE users SET account_preferences = json_set(COALESCE(account_preferences, '{}'), ${entries.map(() => "?, json(?)").join(", ")}) WHERE id = ?`, [
+            ...entries.flatMap(([key, value]) => [`$.${key}`, JSON.stringify(value)]),
+            id,
+        ]);
+    }
+
+    static async setHarvest(id: string, harvest: HarvestRecord, replacing: { harvest_id: string } | { pending_since: string; previous_id: string | null }) {
+        const postgres = User.getRepository().manager.connection.options.type === "postgres";
+        const field = (key: string) => (postgres ? `account_preferences->'harvest'->>'${key}'` : `CAST(json_extract(account_preferences, '$.harvest.${key}') AS text)`);
+        const condition =
+            "harvest_id" in replacing
+                ? `${field("harvest_id")} = $3`
+                : `NOT (COALESCE(${field("status")}, '') IN ('0', '1') AND COALESCE(${field("updated_at")}, '') > $3) AND COALESCE(${field("harvest_id")}, '') = $4`;
+        const merged = postgres
+            ? `COALESCE(account_preferences, '{}'::jsonb) || jsonb_build_object('harvest', CAST($1 AS jsonb))`
+            : `json_set(COALESCE(account_preferences, '{}'), '$.harvest', json($1))`;
+        const rows = (await User.query(
+            sqlReturning(`UPDATE users SET account_preferences = ${merged} WHERE id = $2 AND ${condition} RETURNING id`),
+            "harvest_id" in replacing ? [JSON.stringify(harvest), id, replacing.harvest_id] : [JSON.stringify(harvest), id, replacing.pending_since, replacing.previous_id ?? ""],
+        )) as unknown[];
+        return rows.length > 0;
     }
 
     static async getPublicUser(user_id: string): Promise<PublicUser> {
@@ -400,12 +463,13 @@ export class User extends BaseClass {
     static loginWhere(login: string): FindOptionsWhere<User>[] {
         const tag = login.match(/^(.+)#(\d{4})$/);
         return [
-            { phone: login },
-            { email: login },
+            { phone: login, federated_instance: IsNull() },
+            { email: login, federated_instance: IsNull() },
             {
                 username: ILike((tag?.[1] ?? login).replace(/[\\%_]/g, "\\$&")),
                 discriminator: tag?.[2] ?? "0",
                 bot: false,
+                federated_instance: IsNull(),
             },
         ];
     }
@@ -473,7 +537,9 @@ export class User extends BaseClass {
         bot,
         global_name,
         pride_badges,
+        registration_ip,
     }: {
+        registration_ip?: string | null;
         username: string;
         global_name?: string;
         pride_badges?: string[];
@@ -494,6 +560,7 @@ export class User extends BaseClass {
         // trim special utf8 control characters -> Backspace, Newline, ...
         username = trimSpecial(username);
 
+        assertMaxLength("global_name", global_name, UserFieldCaps.globalName);
         assertIdentityNameAllowed(username);
         assertIdentityNameAllowed(global_name, "global_name");
         if (!bot) User.assertUsernameAllowed(username);
@@ -546,6 +613,7 @@ export class User extends BaseClass {
             created_at: new Date(),
             bot: !!bot,
             pride_badges: [...new Set(pride_badges ?? [])],
+            registration_ip: registration_ip ?? null,
         });
 
         user.validate();
@@ -574,7 +642,7 @@ export class User extends BaseClass {
     async getDmChannelWith(user_id: string) {
         const qry = await Channel.getRepository()
             .createQueryBuilder()
-            .leftJoinAndSelect("Channel.recipients", "rcp")
+            .innerJoin("Channel.recipients", "rcp")
             .where("Channel.type = :type", { type: ChannelType.DM })
             .andWhere("rcp.user_id IN (:...user_ids)", { user_ids: [this.id, user_id] })
             .groupBy("Channel.id")

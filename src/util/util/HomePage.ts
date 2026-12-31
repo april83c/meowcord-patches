@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: AGPL-3.0-only */
 import fs from "node:fs";
 import path from "node:path";
 import { Config } from "./Config";
@@ -6,7 +5,7 @@ import { PUBLIC_ASSETS_FOLDER } from "./Constants";
 import { brandPage, instanceName } from "./Branding";
 import { instanceDescription, instancePage, openGraphTags } from "./OpenGraph";
 
-const escapeHtml = (text: string) => text.replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const escapeHtml = (text: string) => text.replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 export const homePage = (origin?: string) => {
     const { general, register } = Config.get();

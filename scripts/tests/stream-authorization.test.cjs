@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: AGPL-3.0-only */
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -34,6 +33,7 @@ function createFixture() {
         "@spacebar/gateway": {},
         "@spacebar/util": {
             getPermission: async () => ({ has: (name) => permissions.has(name) }),
+            FederatedVoice: { relayStream: async () => false },
             Config: { get: () => ({ regions: { default: "local", available: [{ id: "local" }] } }) },
             Snowflake: { generate: () => "stream" },
         },
@@ -99,6 +99,7 @@ function identifyFixture(owner = false) {
         "./Video": {},
         "./Speaking": {},
         "../util/VoiceSessions": { VoiceSessions: { register: async () => {} } },
+        "../util/DaveIdentity": { daveIdOf: async (user_id) => user_id },
     };
     return {
         ...load("src/webrtc/opcodes/Identify.ts", mocks),
@@ -136,6 +137,38 @@ test("closed stream sockets cannot claim tokens or join media rooms", async () =
     assert.deepEqual(viewer.counts(), { claims: 1, joins: 1 });
 });
 
+test("stream delete only announces to the guild the stream is in", async () => {
+    for (const [guildId, expected] of [
+        ["victim", 0],
+        ["guild", 2],
+    ]) {
+        const events = [];
+        let removed = 0;
+        const handler = load("src/gateway/opcodes/StreamDelete.ts", {
+            "@spacebar/database": {
+                Stream: {
+                    findOne: async () => ({
+                        channel: { guild_id: "guild" },
+                        remove: async () => {
+                            removed++;
+                        },
+                    }),
+                },
+                VoiceState: { findOne: async () => ({ user_id: "owner", guild_id: "guild", save: async () => {}, toPublicVoiceState: () => ({}) }) },
+                Member: { findOne: async () => null },
+            },
+            "@spacebar/gateway": { parseStreamKey: () => ({ type: "guild", channelId: "voice", guildId, userId: "owner" }) },
+            "@spacebar/util": { emitEvent: async (event) => events.push(event), FederatedVoice: { relayStream: async () => false } },
+            "@spacebar/schemas": {},
+            "./instanceOf": { check() {} },
+        });
+        await handler.onStreamDelete.call({ user_id: "owner" }, { d: { stream_key: "key" } });
+        assert.equal(events.length, expected, guildId);
+        assert.equal(removed, expected / 2);
+        assert.ok(events.every((event) => event.guild_id === "guild"));
+    }
+});
+
 test("stream watch refuses token issuance without current membership and connect permission", async () => {
     for (const denied of ["member", "VIEW_CHANNEL", "CONNECT"]) {
         let issued = 0;
@@ -152,7 +185,11 @@ test("stream watch refuses token issuance without current membership and connect
                 },
             },
             "@spacebar/gateway": { parseStreamKey: () => ({ type: "guild", channelId: "voice", guildId: "guild", userId: "owner" }) },
-            "@spacebar/util": { getPermission: async () => ({ has: (name) => name !== denied }), emitEvent: async (event) => events.push(event) },
+            "@spacebar/util": {
+                getPermission: async () => ({ has: (name) => name !== denied }),
+                emitEvent: async (event) => events.push(event),
+                FederatedVoice: { relayStream: async () => false },
+            },
             "@spacebar/schemas": {},
             "./instanceOf": { check() {} },
         };

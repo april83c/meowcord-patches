@@ -2,12 +2,25 @@ package main
 
 import (
 	"math/rand/v2"
+	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
 )
+
+func selectedRemote(p *Peer) string {
+	if p.transport == nil {
+		return "unknown"
+	}
+	pair, err := p.transport.ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		return "unknown"
+	}
+	return net.JoinHostPort(pair.Remote.Address, strconv.Itoa(int(pair.Remote.Port)))
+}
 
 type Peer struct {
 	// unique clientId
@@ -27,9 +40,6 @@ type Peer struct {
 	// single downstream track that all subscribed audio/video is multiplexed onto
 	masterAudio *MultiplexTrack
 	masterVideo *MultiplexTrack
-
-	// subscriptions[publisherID+"_"+trackType] = true (we no longer need the webrtc.RTPSender instance)
-	subscriptions map[string]bool
 
 	sinks map[uint32]*rtcpSink
 
@@ -93,6 +103,7 @@ func (p *Peer) nextRTXSequence(ssrc uint32) uint16 {
 type PublishedTrack struct {
 	ssrc       webrtc.SSRC
 	kind       string
+	key        string
 	publisher  *Peer
 	extensions map[uint8]string
 	stop       chan struct{}

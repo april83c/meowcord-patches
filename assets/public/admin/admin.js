@@ -81,14 +81,73 @@ const debounce = (fn, ms = 250) => {
   };
 };
 
-const toast = (message, kind = "ok") => {
+const toast = (message, kind = "ok", { action } = {}) => {
   const el = document.createElement("div");
   el.className = `toast ${kind === "error" ? "error" : ""}`;
-  el.textContent = message;
+  if (kind === "error") el.setAttribute("role", "alert");
+  const text = document.createElement("span");
+  text.textContent = message;
+  el.append(text);
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn small";
+    button.textContent = action.label;
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      el.remove();
+      await action.run();
+    });
+    el.append(button);
+  }
   const container = $("#toasts");
   container.append(el);
   while (container.children.length > 3) container.firstElementChild.remove();
-  setTimeout(() => el.remove(), kind === "error" ? 6000 : 3000);
+  setTimeout(() => el.remove(), action ? 10000 : kind === "error" ? 6000 : 3000);
+};
+
+const confirmDialog = ({ title, message, confirm: confirmLabel, danger = true }) =>
+  new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "confirm-dialog";
+    dialog.setAttribute("aria-labelledby", "confirm-title");
+    if (message) dialog.setAttribute("aria-describedby", "confirm-message");
+    mount(
+      dialog,
+      html`<form method="dialog" class="stack">
+        <h2 id="confirm-title">${title}</h2>
+        ${message ? html`<p id="confirm-message" class="muted">${message}</p>` : ""}
+        <div class="confirm-actions">
+          <button class="btn" type="submit" value="cancel">Cancel</button>
+          <button class="btn ${danger ? "danger" : "primary"}" type="submit" value="confirm">${confirmLabel}</button>
+        </div>
+      </form>`,
+    );
+    const returnFocus = document.activeElement;
+    document.body.append(dialog);
+    dialog.addEventListener("close", () => {
+      resolve(dialog.returnValue === "confirm");
+      dialog.remove();
+      if (returnFocus?.isConnected && !returnFocus.closest("[inert]")) returnFocus.focus();
+    });
+    dialog.showModal();
+    $(danger ? "button[value=cancel]" : "button[value=confirm]", dialog).focus();
+  });
+
+const emptyCard = (text, action) =>
+  html`<div class="card empty"><p>${text}</p>${action ? html`<button class="btn" type="button" data-empty-action>${action}</button>` : ""}</div>`;
+
+const onRowOpen = (row, open) => {
+  row.tabIndex = 0;
+  row.addEventListener("click", (event) => {
+    if (event.target.closest("a, button, input, select, textarea, label, [data-select]")) return;
+    open(event);
+  });
+  row.addEventListener("keydown", (event) => {
+    if (event.target !== row || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    open(event);
+  });
 };
 
 const userName = (u) => (u ? u.global_name || u.username || u.id : "—");
@@ -200,7 +259,7 @@ let pageRequests = new AbortController();
 
 async function api(
   path,
-  { method = "GET", body, auth: useAuth = true, signal: requestSignal } = {},
+  { method = "GET", body, auth: useAuth = true, signal: requestSignal, reason } = {},
 ) {
   // FormData goes as multipart, and the browser sets its content type with the boundary
   const signal =
@@ -213,6 +272,7 @@ async function api(
   const headers = {};
   if (body !== undefined && !multipart) headers["Content-Type"] = "application/json";
   if (useAuth && currentToken()) headers.Authorization = currentToken();
+  if (reason) headers["X-Audit-Log-Reason"] = encodeURIComponent(reason);
   const res = await fetch(API + path, {
     method,
     headers,
@@ -283,7 +343,29 @@ const RIGHTS = [
   ["PRESENCE", 35, "Presence routing override"],
   ["SEND_BACKDATED_EVENTS", 42, "Send backdated events"],
   ["USE_MASS_INVITES", 43, "Accept mass invites"],
+  ["VIEW_USERS", 51, "View accounts in this dashboard"],
+  ["MODERATE_USERS", 52, "Warn, suspend, disable and ban users and handle reports"],
+  ["VIEW_MODERATION", 53, "Read reports, violations and moderation logs"],
+  ["SUPPORT_USERS", 54, "Account recovery and verification"],
+  ["MANAGE_STAFF", 55, "Manage staff roles below their own"],
+  ["VIEW_AUDIT_LOG", 56, "Read the staff audit log"],
 ];
+const ACCESS_LABELS = {
+  settings: "Settings",
+  status: "Status page",
+  system: "System",
+  users: "View users",
+  manage_users: "Manage users",
+  moderate: "Moderate users",
+  support: "Account support",
+  guilds: "Servers",
+  reports: "Reports and moderation logs",
+  messages: "Messages",
+  staff: "Staff roles",
+  audit: "Audit log",
+};
+const staffRoleBadge = (role) =>
+  html`<span class="badge"><span class="dot" style="background:${role.color == null ? "currentColor" : hexColor(role.color)}"></span>${role.name}</span>`;
 const hasRight = (rights, bit) => {
   try {
     return (BigInt(rights || 0) & (1n << BigInt(bit))) !== 0n;
@@ -572,8 +654,14 @@ $("#logout").addEventListener("click", () => {
 
 /* ---------- router ---------- */
 
+const CAP_CONTEXTS = [
+  ["register", "Registration"],
+  ["login", "Sign-in"],
+  ["passwordReset", "Password reset"],
+];
+
 const TABS = {
-  overview: renderOverview,
+  invites: renderInstanceInvites,
   settings: renderSettings,
   users: renderUsers,
   badges: renderBadges,
@@ -590,13 +678,25 @@ const TABS = {
   performance: renderPerformance,
 };
 
+const ACCESS_RIGHTS = {
+  operator: "OPERATOR",
+  settings: "OPERATOR",
+  status: "OPERATOR",
+  system: "OPERATOR",
+  users: "VIEW_USERS",
+  guilds: "MANAGE_GUILDS",
+  reports: "VIEW_MODERATION",
+  staff: "MANAGE_STAFF",
+  audit: "VIEW_AUDIT_LOG",
+};
+
 let activeHash = location.hash;
 function route() {
   if (!state.overview) return;
   let [tab] = location.hash.replace(/^#\/?/, "").split("/");
   const link = $(`#nav a[data-tab="${CSS.escape(tab || "")}"]`);
-  if (!TABS[tab] || !link || (link.dataset.access && !state.overview.access[link.dataset.access]))
-    tab = "overview";
+  if (!TABS[tab] || !link) tab = "overview";
+  const blocked = TABS[tab] && link?.dataset.access && !state.overview.access[link.dataset.access] ? link : null;
   if (
     !closeDrawer() ||
     ($("form[data-dirty]", $("#view")) && !confirm("Discard unsaved changes?"))
@@ -605,8 +705,9 @@ function route() {
     return;
   }
   for (const a of $$("#nav a")) {
-    a.classList.toggle("active", a.dataset.tab === tab);
-    if (a.dataset.tab === tab) a.setAttribute("aria-current", "page");
+    const current = !blocked && a.dataset.tab === tab;
+    a.classList.toggle("active", current);
+    if (current) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
   activeHash = location.hash;
@@ -614,6 +715,25 @@ function route() {
   pageRequests = new AbortController();
   const view = $("#view").cloneNode(false);
   $("#view").replaceWith(view);
+  if (blocked) {
+    const page = blocked.textContent.trim();
+    const right = ACCESS_RIGHTS[blocked.dataset.access];
+    const label = STAFF_ROLE_RIGHTS.find(([name]) => name === right)?.[2];
+    mount(
+      view,
+      html`<div class="page-head"><div><h1>${page}</h1></div></div>
+        ${emptyCard(
+          right === "OPERATOR" || !label
+            ? `Only the instance operator can open ${page}. Staff roles can't carry the operator right, so ask the operator for what you need here.`
+            : `${page} needs the "${label}" right, which none of your staff roles has. Someone who can manage staff can add it to one of your roles.`,
+          "Go to overview",
+        )}`,
+    );
+    $("[data-empty-action]", view).addEventListener("click", () => {
+      location.hash = "#/overview";
+    });
+    return;
+  }
   mount(
     view,
     html`
@@ -636,10 +756,17 @@ window.addEventListener("hashchange", route);
 /* ---------- drawer ---------- */
 
 let drawerReturnFocus;
+let drawerReturnSelector;
 let drawerScrollState;
+const DRAWER_ROW_KEYS = ["id", "ip", "ban", "invite", "pack", "role", "stickerPack"];
 function openDrawer(title, content) {
   if (!$("#drawer").hidden && !closeDrawer()) return null;
   drawerReturnFocus = document.activeElement;
+  const row = drawerReturnFocus?.closest?.("#view [tabindex]");
+  const key = row && DRAWER_ROW_KEYS.find((name) => row.dataset[name]);
+  drawerReturnSelector = key
+    ? `#view ${row.tagName.toLowerCase()}[data-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}="${CSS.escape(row.dataset[key])}"]`
+    : null;
   const fresh = $("#drawer-body").cloneNode(false);
   $("#drawer-body").replaceWith(fresh);
   $("#drawer-title").textContent = title;
@@ -668,6 +795,7 @@ function closeDrawer({ discard = false } = {}) {
   drawerScrollState = undefined;
   const returnFocus = [
     drawerReturnFocus,
+    drawerReturnSelector && $(drawerReturnSelector),
     $("#nav-search"),
     $("#login-form input[name=login]"),
   ].find(
@@ -682,6 +810,7 @@ function closeDrawer({ discard = false } = {}) {
   );
   returnFocus?.focus();
   drawerReturnFocus = undefined;
+  drawerReturnSelector = undefined;
   $("#drawer-body").innerHTML = "";
   return true;
 }
@@ -689,7 +818,7 @@ $("#drawer").addEventListener("click", (e) => {
   if (e.target.closest("[data-close]")) closeDrawer();
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("#drawer").hidden) closeDrawer();
+  if (e.key === "Escape" && !$("#drawer").hidden && !$("dialog[open]")) closeDrawer();
 });
 
 function filterNavigation() {
@@ -702,9 +831,171 @@ function filterNavigation() {
   $("#nav-empty").hidden = $$("#nav a").some((link) => !link.hidden);
 }
 $("#nav-search").addEventListener("input", filterNavigation);
+
+const jump = { controller: null, options: [], active: -1, generation: 0 };
+const looksLikeIp = (text) => /^[0-9a-f:.]+$/i.test(text) && (/^\d{1,3}(\.\d{1,3}){3}$/.test(text) || (text.includes(":") && text.length > 2));
+
+function setJumpActive(index) {
+  const input = $("#nav-search");
+  const items = $$("[role=option]", $("#jump-results"));
+  jump.active = items.length ? (index + items.length) % items.length : -1;
+  for (const [i, item] of items.entries()) item.setAttribute("aria-selected", String(i === jump.active));
+  const current = items[jump.active];
+  if (current) {
+    input.setAttribute("aria-activedescendant", current.id);
+    current.scrollIntoView({ block: "nearest" });
+  } else input.removeAttribute("aria-activedescendant");
+}
+
+function hideJump() {
+  jump.controller?.abort();
+  jump.generation++;
+  jump.options = [];
+  jump.active = -1;
+  const list = $("#jump-results");
+  list.hidden = true;
+  list.replaceChildren();
+  $("#nav-search").setAttribute("aria-expanded", "false");
+  $("#nav-search").removeAttribute("aria-activedescendant");
+}
+
+function chooseJump(index) {
+  const option = jump.options[index];
+  if (!option) return;
+  const input = $("#nav-search");
+  input.value = "";
+  filterNavigation();
+  hideJump();
+  option.open();
+}
+
+function renderJump(query, groups, status) {
+  const list = $("#jump-results");
+  jump.options = groups.flatMap((group) => group.items);
+  let index = 0;
+  mount(
+    list,
+    html`${groups.map(
+      (group) =>
+        group.items.length
+          ? html`<div class="jump-group" role="group" aria-label="${group.label}">
+              <div class="jump-label" aria-hidden="true">${group.label}</div>
+              ${group.items.map((item) => {
+                const id = `jump-option-${index++}`;
+                return html`<div class="jump-option" role="option" id="${id}" aria-selected="false" data-index="${index - 1}">${item.render}</div>`;
+              })}
+            </div>`
+          : "",
+    )}${status ? html`<p class="jump-status muted">${status}</p>` : ""}`,
+  );
+  list.hidden = false;
+  $("#nav-search").setAttribute("aria-expanded", "true");
+  setJumpActive(jump.options.length ? 0 : -1);
+}
+
+const runJump = debounce(async (query) => {
+  const generation = ++jump.generation;
+  jump.controller?.abort();
+  const controller = new AbortController();
+  jump.controller = controller;
+  const access = state.overview?.access ?? {};
+  const ip = access.users && looksLikeIp(query);
+  renderJump(query, [], "Searching…");
+  const search = (path) => api(path, { signal: controller.signal }).catch((error) => (error.status === 499 ? null : { error }));
+  const [users, guilds] = await Promise.all([
+    access.users ? search(`/admin/users?${new URLSearchParams({ q: query, origin: "all", limit: 5 })}`) : null,
+    access.guilds && !ip ? search(`/admin/guilds?${new URLSearchParams({ q: query, origin: "all", limit: 5 })}`) : null,
+  ]);
+  if (generation !== jump.generation || $("#nav-search").value.trim() !== query) return;
+  const groups = [];
+  if (ip)
+    groups.push({
+      label: "Address",
+      items: [{ open: () => openIp(query), render: html`<span class="jump-main"><code>${query}</code><span class="muted">Open this address</span></span>` }],
+    });
+  if (users?.users?.length)
+    groups.push({
+      label: ip ? `Accounts on this address (${fmtNumber(users.total)})` : `People (${fmtNumber(users.total)})`,
+      items: users.users.map((u) => ({
+        open: () => openUser(u.id),
+        render: html`${avatar(u)}<span class="jump-main"><strong>${userName(u)}</strong><span class="muted">${userTag(u)}${u.email ? ` · ${u.email}` : ""}${u.federated_instance ? ` · ${u.federated_instance}` : ""}${u.disabled ? " · disabled" : ""}</span></span>`,
+      })),
+    });
+  if (guilds?.guilds?.length)
+    groups.push({
+      label: `Servers (${fmtNumber(guilds.total)})`,
+      items: guilds.guilds.map((g) => ({
+        open: () => openGuild(g.id),
+        render: html`${guildIcon(g)}<span class="jump-main"><strong>${g.name}</strong><span class="muted">${plural(g.member_count, "member")}${g.federated_instance ? ` · ${g.federated_instance}` : ""}</span></span>`,
+      })),
+    });
+  if (users?.total > users?.users?.length && !ip)
+    groups.push({
+      label: "More",
+      items: [
+        {
+          open: () => {
+            usersState.q = query;
+            usersState.offset = 0;
+            usersState.selected.clear();
+            if (location.hash === "#/users") route();
+            else location.hash = "#/users";
+          },
+          render: html`<span class="jump-main"><span>Show all ${plural(users.total, "matching account")}</span></span>`,
+        },
+      ],
+    });
+  const failed = [users, guilds].find((result) => result?.error);
+  renderJump(
+    query,
+    groups,
+    groups.length ? (failed ? failed.error.message : "") : failed ? failed.error.message : "No people, servers or addresses match. Matching pages are listed below.",
+  );
+}, 200);
+
+$("#nav-search").addEventListener("input", (event) => {
+  const query = event.target.value.trim();
+  if (query.length < 2 || !state.overview) return hideJump();
+  runJump(query);
+});
+$("#nav-search").addEventListener("keydown", (event) => {
+  const open = !$("#jump-results").hidden && jump.options.length;
+  if (event.key === "ArrowDown" && open) {
+    event.preventDefault();
+    setJumpActive(jump.active + 1);
+  } else if (event.key === "ArrowUp" && open) {
+    event.preventDefault();
+    setJumpActive(jump.active - 1);
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    if (open && jump.active >= 0) return chooseJump(jump.active);
+    const link = $$("#nav a").find((a) => !a.hidden);
+    if (!link) return;
+    event.target.value = "";
+    filterNavigation();
+    hideJump();
+    link.click();
+  } else if (event.key === "Escape" && event.target.value) {
+    event.preventDefault();
+    event.target.value = "";
+    filterNavigation();
+    hideJump();
+  }
+});
+$("#jump-results").addEventListener("mousedown", (event) => event.preventDefault());
+$("#jump-results").addEventListener("click", (event) => {
+  const option = event.target.closest("[role=option]");
+  if (option) chooseJump(Number(option.dataset.index));
+});
+$("#nav").addEventListener("click", (event) => {
+  if (!event.target.closest("a") || !$("#nav-search").value) return;
+  $("#nav-search").value = "";
+  filterNavigation();
+  hideJump();
+});
 function markFormDirty(event) {
   const form = event.target.closest("form");
-  if (form && form.id !== "login-form") {
+  if (form && form.id !== "login-form" && !form.hasAttribute("data-action-form")) {
     const control = event.target;
     const value =
       control.type === "file"
@@ -740,7 +1031,7 @@ document.addEventListener("keydown", (event) => {
     $("#nav-search").focus();
     $("#nav-search").select();
   }
-  if (event.key === "Tab" && !$("#drawer").hidden) {
+  if (event.key === "Tab" && !$("#drawer").hidden && !$("dialog[open]")) {
     const focusable = $$(
       "button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]",
       $("#drawer"),
@@ -757,71 +1048,16 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-/* ---------- overview ---------- */
-
-async function renderOverview(view) {
-  const o = await api("/admin");
-  state.overview = o;
-  syncNavCounts();
-  const status = await api("/status/summary.json", { auth: false }).catch(() => null);
-  const stat = (label, value, href) => html`
-        <a class="card stat" ${href ? raw(`href="${escapeHtml(href)}"`) : ""} style="text-decoration:none;color:inherit">
-            <div class="muted">${label}</div>
-            <div class="value">${value}</div>
-        </a>
-    `;
-
-  mount(
-    view,
-    html`
-            <div class="page-head">
-                <div>
-                    <h1>${o.instance.name}</h1>
-                    <p class="muted">${o.instance.description || "No description set."}</p>
-                </div>
-                ${
-                  o.access.settings
-                    ? html`
-                        <a class="btn" href="#/settings">Edit site settings</a>
-                      `
-                    : ""
-                }
-            </div>
-            <div class="stack">
-                <div class="stats">
-                    ${stat("Users", fmtNumber(o.counts.users), o.access.users ? "#/users" : null)}
-                    ${stat("Servers", fmtNumber(o.counts.guilds), o.access.guilds ? "#/guilds" : null)} ${stat("Messages", fmtNumber(o.counts.messages))}
-                    ${stat("Memberships", fmtNumber(o.counts.members))} ${stat("Disabled accounts", fmtNumber(o.counts.disabled_users), o.access.users ? "#/users" : null)}
-                    ${stat("Open incidents", fmtNumber(o.counts.open_incidents), o.access.status ? "#/status" : null)}
-                    ${o.access.reports ? stat("Open reports", fmtNumber(o.counts.open_reports), "#/reports") : ""}
-                </div>
-                <p class="muted">Counts sampled ${fmtDate(o.counts_sampled_at)}. Refresh every ${o.counts_refresh_seconds ?? 30} seconds.</p>
-                <div class="card">
-                    <h3>Instance</h3>
-                    <div class="list">
-                        <div class="list-item">
-                            <span class="grow muted">Public status</span
-                            >${status ? html`<span class="badge ${status.status.indicator === "none" ? "ok" : status.status.indicator === "maintenance" ? "info" : "warn"}"><span class="dot"></span>${status.status.description}</span>` : "—"}
-                        </div>
-                        <div class="list-item"><span class="grow muted">Uptime</span><span>${fmtDuration(o.uptime)}</span></div>
-                        <div class="list-item"><span class="grow muted">Revision</span><code>${o.revision?.rev?.slice(0, 10) ?? "unknown"}</code></div>
-                        <div class="list-item"><span class="grow muted">Instance ID</span><code>${o.instance.id}</code></div>
-                        <div class="list-item">
-                            <span class="grow muted">Your access</span
-                            ><span class="badges"
-                                >${Object.entries(o.access)
-                                  .filter(([k, v]) => v && k !== "operator")
-                                  .map(([k]) => html`<span class="badge accent">${k}</span>`)}</span
-                            >
-                        </div>
-                    </div>
-                </div>
-            </div>
-        `,
-  );
-}
-
 /* ---------- settings ---------- */
+
+const ADDRESS_HEADERS = [
+  ["", "Automatic: X-Forwarded-For from trusted proxies, and CF-Connecting-IP when Cloudflare connects"],
+  ["X-Forwarded-For", "X-Forwarded-For"],
+  ["CF-Connecting-IP", "CF-Connecting-IP (Cloudflare)"],
+  ["True-Client-IP", "True-Client-IP (Cloudflare Enterprise, Akamai)"],
+  ["X-Real-IP", "X-Real-IP (nginx)"],
+  ["Fly-Client-IP", "Fly-Client-IP (Fly.io)"],
+];
 
 const CAP_MODES = [
   ["core", "Cap core (default)"],
@@ -882,6 +1118,7 @@ const RESOURCE_LIMITS = {
       ["maxWebhooks", "Webhooks"],
       ["maxName", "Name characters"],
       ["maxGroupDmRecipients", "Group DM participants"],
+      ["maxStaffGroupDmRecipients", "Group DM participants added by accounts that bypass rate limits"],
     ],
   ],
 };
@@ -986,7 +1223,7 @@ async function renderSettings(view) {
                 </div>
                 <div class="card">
                     <h2>External requests</h2>
-                    <p class="muted">Local files and cached assets remain available. By default, only Discord's existing decoration artwork can be downloaded.</p>
+                    <p class="muted">Local files and cached assets remain available. By default every Discord and Steam download is on and third-party integrations are off.</p>
                     <div class="stack">
                         ${toggle("externalRequests.discordDecorations", "Download existing Discord decoration artwork", "Avatar decorations, nameplates and profile effects. Shop items remain free.")}
                         ${toggle("externalRequests.discordAssetFallback", "Download other missing Discord assets")}
@@ -995,6 +1232,7 @@ async function renderSettings(view) {
                         ${toggle("externalRequests.discordTemplates", "Import server templates from Discord")}
                         ${toggle("externalRequests.discordStickerPacks", "Import standard sticker packs from Discord")}
                         ${toggle("externalRequests.discordBadDomains", "Download Discord's blocked-domain list")}
+                        ${toggle("externalRequests.steamAssetFallback", "Download Steam avatar frame artwork", "Art for the Steam frames in the shop, fetched through the outbound proxy when someone views one.")}
                         ${toggle("externalRequests.thirdParty", "Allow configured third-party integrations", "Also requires configuring each provider. Leave off for local operation.")}
                     </div>
                 </div>
@@ -1094,7 +1332,7 @@ async function renderSettings(view) {
                     <div class="stack">
                         ${toggle("register.disabled", "Disable registration entirely", "Nobody can create an account, including with an invite.")}
                         ${toggle("register.allowNewRegistration", "Allow new registrations", "Turn off to stop new sign-ups while keeping invite-based registration rules.")}
-                        ${toggle("register.requireInvite", "Require an invite to register", "New accounts must join through an invite link.")}
+                        ${toggle("register.requireInvite", "Make the instance invite-only", "New accounts need an instance invite from a member or from Instance invites. Guild invites don't count.")}
                         ${toggle("register.guestsRequireInvite", "Require an invite for guest accounts", "Guest accounts are created without a password.")}
                         ${toggle("register.email.required", "Require an email address", "Off lets people sign up with only a username and password.")}
                         ${invertedToggle("defaults.user.verified", "Verify email addresses", "Sends each new account a link to confirm its address. Off marks new accounts as verified without checking. Needs email delivery.")}
@@ -1119,6 +1357,30 @@ ${(s.register.blacklistedUsernames ?? []).join("\n")}</textarea>
                         ${number("register.dateOfBirth.minimum", "Minimum age", "Years. Set to 0 to accept any date of birth.")}
                         ${number("register.password.minLength", "Minimum password length", "", 1)} ${number("register.password.minNumbers", "Digits a password needs")}
                         ${number("register.password.minUpperCase", "Capital letters a password needs")} ${number("register.password.minSymbols", "Symbols a password needs")}
+                    </div>
+                    <h3 style="margin-top:16px">Instance invites</h3>
+                    <p class="muted">Every member gets invites to bring people in. Each person who joins uses one. Give someone more from their page in Users & profiles.</p>
+                    <div class="form-grid">
+                        ${number("register.instanceInvites.perUser", "Invites per member", "Raising it gives every member more right away.")}
+                        ${number("register.instanceInvites.minAccountAgeDays", "Days before a new account gets invites", "0 gives them right away. Extra invites you grant work at any age.")}
+                        ${number("register.instanceInvites.maxUsesPerInvite", "People one member invite can let in", "", 1)}
+                        ${number("register.instanceInvites.maxAgeDays", "Longest a member invite can last", "Days. 0 lets member invites last until they're used.")}
+                    </div>
+                </div>
+                <div class="card">
+                    <h2>Client addresses</h2>
+                    <p class="muted">Rate limits, address bans and the accounts per address limit all use the address picked here. Behind a proxy or Cloudflare, a wrong choice makes everyone share one address. Check the Users page afterwards: accounts should show different addresses.</p>
+                    <div class="form-grid">
+                        <label
+                            >Address header<span class="hint">Read only when the connection comes from a trusted proxy or from Cloudflare, so visitors can't set it themselves.</span
+                            ><select name="network.forwardedFor">
+                                ${options(ADDRESS_HEADERS, s.network?.forwardedFor ?? "")}
+                            </select></label
+                        >
+                        <label
+                            >Trusted proxies<span class="hint">Comma separated addresses, ranges or the names loopback, linklocal and uniquelocal. Blank means loopback, linklocal, uniquelocal. Takes effect after a restart.</span
+                            ><input name="network.trustedProxies" value="${s.network?.trustedProxies ?? ""}" placeholder="loopback, linklocal, uniquelocal"
+                        /></label>
                     </div>
                 </div>
                 <div class="card">
@@ -1152,6 +1414,23 @@ ${(s.register.blacklistedUsernames ?? []).join("\n")}</textarea>
                         ${toggle("register.requireCaptcha", "Require Cap to create an account", "Always displays the selected Cap widget before an account can be created. Cap core is the default.")}
                         ${toggle("login.requireCaptcha", "Ask for a captcha when signing in", "")}
                         ${toggle("passwordReset.requireCaptcha", "Ask for a captcha when requesting a password reset", "")}
+                        <div data-cap-core class="stack">
+                            ${toggle("captcha.blockAutomatedBrowsers", "Refuse headless and automated browsers", "Checks signals like navigator.webdriver, HeadlessChrome and software WebGL inside the challenge. It stops cheap bots, not a determined attacker with a real browser. The dev setup turns it off so its scripts can solve Cap.")}
+                            <p class="muted">
+                                Proof-of-work cost for each place Cap is used. A browser finds one hash per proof, and every difficulty step makes each proof 16 times harder.
+                                Registration at 64 proofs and difficulty 5 took 3 to 6 seconds in desktop Brave on an Apple M3. Phones take longer.
+                            </p>
+                            <div class="form-grid">
+                                ${CAP_CONTEXTS.map(
+                                  ([key, label]) =>
+                                    html`<fieldset class="stack" style="gap:6px;border:0;padding:0;margin:0">
+                                            <legend><strong style="font-size:13px">${label}</strong></legend>
+                                            ${number(`captcha.challenges.${key}.count`, "Proofs", "", 1)} ${number(`captcha.challenges.${key}.difficulty`, "Difficulty", "1 to 8", 1)}
+                                            ${number(`captcha.challenges.${key}.size`, "Salt length", "16 to 64", 16)}
+                                        </fieldset>`,
+                                )}
+                            </div>
+                        </div>
                     </div>
                 </div>
                 <div class="card">
@@ -1215,7 +1494,7 @@ ${(s.register.blacklistedUsernames ?? []).join("\n")}</textarea>
         input.required = standalone && (input.name !== "captcha.secret" || !s.captcha.secret_set);
       }
     }
-    $("[data-cap-core]", view).hidden = standalone;
+    for (const core of $$("[data-cap-core]", view)) core.hidden = standalone;
   };
   $("#captcha-provider", view).addEventListener("change", syncCaptchaProvider);
   syncCaptchaProvider();
@@ -1360,21 +1639,126 @@ function latestList(view, results, status) {
 
 /* ---------- users ---------- */
 
-const usersState = { q: "", filter: "all", offset: 0, limit: 50 };
+const usersState = { q: "", filter: "all", origin: "local", sort: "newest", offset: 0, limit: 50, selected: new Set() };
+const USER_SORTS = [
+  ["newest", "Newest first"],
+  ["oldest", "Oldest first"],
+  ["name", "Username, A to Z"],
+];
+const ipsState = { q: "", offset: 0, limit: 50 };
+const BULK_CHUNK = 100;
+
+const plural = (count, one, many = `${one}s`) => `${fmtNumber(count)} ${count === 1 ? one : many}`;
+
+async function runBulkRemoval(ids, { action, deleteMessages, ban, reason }, progress) {
+  const totals = { processed: 0, skipped: 0, messages: 0 };
+  for (let start = 0; start < ids.length; start += BULK_CHUNK) {
+    progress?.(start, ids.length);
+    const result = await api("/admin/users/bulk", {
+      method: "POST",
+      body: {
+        user_ids: ids.slice(start, start + BULK_CHUNK),
+        action,
+        delete_messages: deleteMessages,
+        ban,
+        ...(reason ? { reason } : {}),
+      },
+    });
+    totals.processed += result.processed.length;
+    totals.skipped += result.skipped.length;
+    totals.messages += result.messages_deleted;
+  }
+  progress?.(ids.length, ids.length);
+  return totals;
+}
+
+const removalTitle = ({ action }, count) => `${action === "delete" ? "Delete" : "Disable"} ${plural(count, "account")}?`;
+const removalLabel = ({ action }, count) => `${action === "delete" ? "Delete" : "Disable"} ${plural(count, "account")}`;
+const describeRemoval = ({ action, deleteMessages }) =>
+  action === "delete"
+    ? "The accounts and every message they sent are deleted permanently. This can't be undone."
+    : `They're signed out everywhere and can't sign in until you enable them again.${deleteMessages ? " Every message they sent is deleted, and deleted messages can't be restored." : ""}`;
+const IP_BAN_EFFECT =
+  "Registration and sign-in from this address are refused and tokens used from it stop working. Staff accounts and people from other instances are never caught.";
+const IP_LIFT_EFFECT = "People can register and sign in from this address again. Bans that spread from it to accounts are lifted too.";
+
+const removalSummary = (action, totals) =>
+  [
+    `${plural(totals.processed, "account")} ${action === "delete" ? "deleted" : "disabled"}`,
+    totals.messages ? `${plural(totals.messages, "message")} deleted` : "",
+    totals.skipped ? `${fmtNumber(totals.skipped)} skipped` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+const removalActions = () =>
+  [
+    state.overview.access.moderate ? ["disable", "Disable accounts"] : null,
+    state.overview.access.manage_users ? ["delete", "Delete accounts"] : null,
+  ].filter(Boolean);
+
+const removalOptions = (prefix) => html`
+  <label
+    >Action<select name="action" id="${prefix}-action">
+      ${options(removalActions(), removalActions()[0]?.[0])}
+    </select></label
+  >
+  ${
+    state.overview.access.messages
+      ? html`<label class="toggle"
+          ><input type="checkbox" name="delete_messages" id="${prefix}-messages" /><span
+            >Delete every message they sent<span class="hint">Deleting an account always removes its messages.</span></span
+          ></label
+        >`
+      : ""
+  }
+`;
+
+const readRemovalOptions = (root) => {
+  const action = $("[name=action]", root).value;
+  return {
+    action,
+    deleteMessages: action === "delete" || !!$("[name=delete_messages]", root)?.checked,
+    ban: false,
+  };
+};
 
 async function renderUsers(view) {
+  const [, , requested] = location.hash.split("/");
+  const canSeeBans = state.overview.access.reports;
+  const sub = requested === "bans" && !canSeeBans ? "" : requested;
+  const current = ["ips", "remote", "bans"].includes(sub) ? sub : "";
+  const tab = (key, href, label) =>
+    html`<a class="btn small ${current === key ? "primary" : ""}" href="${href}" ${current === key ? raw('aria-current="page"') : ""}>${label}</a>`;
+  const tabs = html`<div class="row view-switch" role="navigation" aria-label="Users views">
+    ${tab("", "#/users", "Accounts")} ${tab("remote", "#/users/remote", "Other instances")} ${tab("ips", "#/users/ips", "IP addresses")} ${canSeeBans ? tab("bans", "#/users/bans", "IP bans") : ""}
+  </div>`;
+  if (sub === "ips") return renderIps(view, tabs);
+  if (sub === "bans") return renderIpBans(view, tabs);
+  const remote = sub === "remote";
+  if (usersState.origin !== (remote ? "remote" : "local")) {
+    usersState.origin = remote ? "remote" : "local";
+    usersState.offset = 0;
+    usersState.selected.clear();
+  }
+
   mount(
     view,
     html`
             <div class="page-head">
                 <div>
                     <h1>Users</h1>
-                    <p class="muted">Search by name, email or ID. Click a user to edit or ban them.</p>
+                    <p class="muted">${
+                      remote
+                        ? "People from other instances that this instance stores because they share a server or a DM with someone here. Their home instance owns their profiles, so you can only disable, suspend or delete them here. Block them or their instance on the Federation page."
+                        : "Accounts registered on this instance. Search by name, @handle, name#1234, email, ID or IP address. Open a user to edit, suspend or ban them."
+                    }</p>
                 </div>
             </div>
+            ${tabs}
             <div class="row" style="margin-bottom:12px">
                 <label class="grow list-search"
-                    >Find users<input id="user-search" type="search" placeholder="Search names, emails or IDs" value="${usersState.q}" aria-controls="user-results"
+                    >Find users<input id="user-search" type="search" placeholder="Search names, emails, IDs or IPs" value="${usersState.q}" aria-controls="user-results"
                 /></label>
                 <label class="list-filter"
                     ><span id="user-filter-label">Filter users</span
@@ -1386,29 +1770,71 @@ async function renderUsers(view) {
                             ["verified", "Verified email"],
                             ["unverified", "Unverified email"],
                             ["bots", "Bots"],
+                            ["suspended", "Suspended now"],
+                            ["pending", "Waiting for approval"],
+                            ["with_reason", "Gave a join reason"],
                           ],
                           usersState.filter,
                         )}
                     </select></label
                 >
+                <label class="list-filter">Sort<select id="user-sort" aria-controls="user-results">${options(USER_SORTS, usersState.sort)}</select></label>
             </div>
+            <form class="card bulk-bar" id="user-bulk" data-action-form hidden>
+                <div class="row bulk-summary">
+                    <strong id="user-bulk-count" role="status" aria-live="polite"></strong>
+                    <button class="btn small" type="button" id="user-bulk-matching" hidden></button>
+                    <button class="btn small ghost" type="button" id="user-bulk-clear">Clear selection</button>
+                </div>
+                <div class="row bulk-controls">
+                    ${removalOptions("user-bulk")}
+                    <button class="btn danger" type="submit" id="user-bulk-run">Apply to selected</button>
+                </div>
+            </form>
             <div class="list-status muted" id="user-status" role="status" aria-live="polite" hidden></div>
             <div id="user-results"><div class="spinner">Loading…</div></div>
         `,
   );
 
   const results = $("#user-results", view);
+  const bulk = $("#user-bulk", view);
+  const canBulk = removalActions().length > 0;
   const requests = latestList(view, results, $("#user-status", view));
+  let lastTotal = 0;
+  const query = () => ({ q: usersState.q, filter: usersState.filter, origin: usersState.origin });
+  const syncBulk = () => {
+    const count = usersState.selected.size;
+    bulk.hidden = !count;
+    $("#user-bulk-count", view).textContent = `${plural(count, "account")} selected`;
+    const boxes = $$("[data-select-user]", results);
+    const checked = boxes.filter((box) => usersState.selected.has(box.dataset.selectUser)).length;
+    for (const box of boxes) box.checked = usersState.selected.has(box.dataset.selectUser);
+    const all = $("#user-select-page", results);
+    if (all) {
+      all.checked = boxes.length > 0 && checked === boxes.length;
+      all.indeterminate = checked > 0 && checked < boxes.length;
+    }
+    const matching = $("#user-bulk-matching", view);
+    matching.hidden = !(lastTotal > count && boxes.length && checked === boxes.length);
+    matching.textContent = `Select all ${plural(lastTotal, "matching account")}`;
+  };
+  const clearSelection = () => {
+    usersState.selected.clear();
+    syncBulk();
+  };
+
   const load = async () => {
     const params = new URLSearchParams({
-      q: usersState.q,
-      filter: usersState.filter,
+      ...query(),
+      sort: usersState.sort,
       limit: usersState.limit,
-      offset: usersState.offset,
     });
+    const remember = pageQuery(usersState, params);
     await requests.load(
       `/admin/users?${params}`,
-      ({ users, total }) => {
+      ({ users, total, next }) => {
+        remember(next);
+        lastTotal = total;
         mount(
           results,
           users.length
@@ -1417,8 +1843,9 @@ async function renderUsers(view) {
                                   <table>
                                       <thead>
                                           <tr>
+                                              ${canBulk ? html`<th style="width:1%"><input type="checkbox" id="user-select-page" aria-label="Select every user on this page" /></th>` : ""}
                                               <th>User</th>
-                                              <th class="hide-sm">Email</th>
+                                              <th class="hide-sm">${remote ? "Instance" : "Email"}</th>
                                               <th class="hide-sm">Joined</th>
                                               <th>Flags</th>
                                           </tr>
@@ -1427,6 +1854,7 @@ async function renderUsers(view) {
                                           ${users.map(
                                             (u) => html`
                                                   <tr data-id="${u.id}">
+                                                      ${canBulk ? html`<td data-select><input type="checkbox" data-select-user="${u.id}" aria-label="Select ${userName(u)}" /></td>` : ""}
                                                       <td>
                                                           <div class="ident">
                                                               ${avatar(u)}
@@ -1434,7 +1862,7 @@ async function renderUsers(view) {
                                                           </div>
                                                       </td>
                                                       <td class="hide-sm">${
-                                                        u.email ||
+                                                        (remote ? u.federated_instance : u.email) ||
                                                         html`
                                                           <span class="muted">—</span>
                                                         `
@@ -1449,31 +1877,600 @@ async function renderUsers(view) {
                               </div>
                               ${pager(total, usersState)}
                           `
-            : html`
-                <div class="card empty">No users match.</div>
-              `,
+            : usersState.q || usersState.filter !== "all"
+              ? emptyCard("No accounts match this search and filter.", "Clear search and filter")
+              : emptyCard("No users from other instances are stored here. They appear once people here talk to someone on another instance.", "Show local accounts"),
         );
+        $("[data-empty-action]", results)?.addEventListener("click", () => {
+          if (!usersState.q && usersState.filter === "all") {
+            location.hash = "#/users";
+            return;
+          }
+          usersState.q = "";
+          usersState.filter = "all";
+          usersState.offset = 0;
+          $("#user-search", view).value = "";
+          $("#user-filter", view).value = "all";
+          load();
+          $("#user-search", view).focus();
+        });
         for (const row of $$("tbody tr", results))
-          row.addEventListener("click", () => openUser(row.dataset.id, load));
+          onRowOpen(row, (event) => {
+            if (!event.target.closest("[data-select]")) openUser(row.dataset.id, load);
+          });
+        for (const box of $$("[data-select-user]", results))
+          box.addEventListener("change", () => {
+            if (box.checked) usersState.selected.add(box.dataset.selectUser);
+            else usersState.selected.delete(box.dataset.selectUser);
+            syncBulk();
+          });
+        $("#user-select-page", results)?.addEventListener("change", (event) => {
+          for (const box of $$("[data-select-user]", results)) {
+            if (event.target.checked) usersState.selected.add(box.dataset.selectUser);
+            else usersState.selected.delete(box.dataset.selectUser);
+          }
+          syncBulk();
+        });
         bindPager(results, total, usersState, load);
+        syncBulk();
       },
       load,
     );
   };
+
+  $("#user-bulk-clear", view).addEventListener("click", clearSelection);
+  $("#user-bulk-matching", view).addEventListener("click", async (event) => {
+    const selection = await act(event.currentTarget, () =>
+      api(`/admin/users/bulk?${new URLSearchParams(query())}`),
+    );
+    if (!selection) return;
+    for (const id of selection.ids) usersState.selected.add(id);
+    syncBulk();
+    if (selection.truncated)
+      toast(`Selected the newest ${plural(selection.ids.length, "account")} of ${fmtNumber(selection.total)}. Run the action again for the rest.`);
+  });
+  const actionSelect = $("[name=action]", bulk);
+  const syncAction = () => {
+    const box = $("[name=delete_messages]", bulk);
+    if (!box) return;
+    box.disabled = actionSelect.value === "delete";
+    if (box.disabled) box.checked = true;
+  };
+  actionSelect.addEventListener("change", syncAction);
+  bulk.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const ids = [...usersState.selected];
+    const choice = readRemovalOptions(bulk);
+    const self = ids.includes(state.me.id) ? " Your own account is skipped." : "";
+    if (!ids.length || !await confirmDialog({ title: removalTitle(choice, ids.length), message: `${describeRemoval(choice)}${self}`, confirm: removalLabel(choice, ids.length) })) return;
+    const button = $("#user-bulk-run", bulk);
+    const label = button.textContent;
+    const totals = await act(button, () =>
+      runBulkRemoval(ids, choice, (done, total) => {
+        button.textContent = `Working… ${fmtNumber(done)} of ${fmtNumber(total)}`;
+      }),
+    );
+    button.textContent = label;
+    if (!totals) return;
+    toast(removalSummary(choice.action, totals));
+    clearSelection();
+    load();
+  });
 
   const search = debounce(load);
   $("#user-search", view).addEventListener("input", (e) => {
     requests.cancel();
     usersState.q = e.target.value.trim();
     usersState.offset = 0;
+    usersState.selected.clear();
     search();
+  });
+  $("#user-sort", view).addEventListener("change", (e) => {
+    usersState.sort = e.target.value;
+    usersState.offset = 0;
+    load();
   });
   $("#user-filter").addEventListener("change", (e) => {
     usersState.filter = e.target.value;
     usersState.offset = 0;
+    usersState.selected.clear();
+    load();
+  });
+  syncAction();
+  await load();
+}
+
+const ipBansState = { kind: "all", q: "", offset: 0, limit: 50, selected: new Set() };
+
+const IP_BAN_KINDS = [
+  ["all", "All address bans"],
+  ["explicit", "Set by staff"],
+  ["spread", "Spread from another ban"],
+];
+
+const restoreIpBans = async (bans) => {
+  const explicit = bans.filter((ban) => !ban.propagated);
+  let restored = 0;
+  for (const ban of explicit) {
+    const done = await act(null, () => api("/admin/ips/bans", { method: "POST", body: { ip: ban.ip, reason: ban.reason } }));
+    if (done) restored++;
+  }
+  const skipped = bans.length - explicit.length;
+  if (!restored && explicit.length) return;
+  toast(
+    `Banned ${plural(restored, "address", "addresses")} again.${skipped ? ` ${plural(skipped, "spread ban")} stayed lifted.` : ""} Account bans that spread from them stay lifted.`,
+  );
+};
+
+const liftIpBansWithUndo = async (button, bans) => {
+  const lifted = [];
+  const total = { spread: 0 };
+  const label = button?.textContent;
+  const result = await act(button, async () => {
+    for (let start = 0; start < bans.length; start += 100) {
+      if (button && bans.length > 100) button.textContent = `Lifting… ${fmtNumber(start)} of ${fmtNumber(bans.length)}`;
+      const page = await api("/admin/ips/bans/lift", { method: "POST", body: { ban_ids: bans.slice(start, start + 100).map((ban) => ban.id) } });
+      lifted.push(...page.lifted);
+      total.spread += page.spread_lifted;
+    }
+    return true;
+  });
+  if (button && label) button.textContent = label;
+  if (!result) return false;
+  const spread = total.spread ? ` and ${plural(total.spread, "ban")} that spread from them` : "";
+  toast(`Lifted ${lifted.length === 1 ? `the ban on ${lifted[0].ip}` : plural(lifted.length, "address ban")}${spread}`, "ok", {
+    action: lifted.length ? { label: "Undo", run: () => restoreIpBans(lifted).then(() => ipBansState.reload?.()) } : undefined,
+  });
+  return true;
+};
+
+async function renderIps(view, tabs) {
+  mount(
+    view,
+    html`
+      <div class="page-head">
+        <div>
+          <h1>Users</h1>
+          <p class="muted">
+            Addresses accounts registered on or signed in from, with the most accounts first. Session addresses go away when a session ends, registration addresses stay.
+          </p>
+        </div>
+      </div>
+      ${tabs}
+      <div class="row" style="margin-bottom:12px">
+        <label class="grow list-search"
+          >Find addresses<input id="ip-search" type="search" inputmode="text" placeholder="Start of an address, like 203.0.113." value="${ipsState.q}" aria-controls="ip-results"
+        /></label>
+      </div>
+      <div class="list-status muted" id="ip-status" role="status" aria-live="polite" hidden></div>
+      <div id="ip-results"><div class="spinner">Loading…</div></div>
+    `,
+  );
+  const results = $("#ip-results", view);
+  const requests = latestList(view, results, $("#ip-status", view));
+  const load = async () => {
+    const params = new URLSearchParams({ q: ipsState.q, limit: ipsState.limit, offset: ipsState.offset });
+    await requests.load(
+      `/admin/ips?${params}`,
+      ({ ips, total }) => {
+        mount(
+          results,
+          ips.length
+            ? html`<div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Address</th>
+                        <th>Accounts</th>
+                        <th class="hide-sm">Registered here</th>
+                        <th class="hide-sm">Last seen</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${ips.map(
+                        (row) => html`<tr data-ip="${row.ip}">
+                          <td><code>${row.ip}</code></td>
+                          <td class="num">${fmtNumber(row.accounts)}</td>
+                          <td class="hide-sm num">${fmtNumber(row.registrations)}</td>
+                          <td class="hide-sm">${fmtDate(row.last_seen)}</td>
+                          <td>${row.ban_id ? html`<span class="badge danger">Banned</span>` : html`<span class="muted">Allowed</span>`}</td>
+                        </tr>`,
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                ${pager(total, ipsState)}`
+            : ipsState.q
+              ? emptyCard("No addresses match. Search for the start of an address, like 203.0.113.", "Clear search")
+              : emptyCard("No addresses recorded yet. They appear when people register or sign in.", "Show accounts"),
+        );
+        $("[data-empty-action]", results)?.addEventListener("click", () => {
+          if (!ipsState.q) {
+            location.hash = "#/users";
+            return;
+          }
+          ipsState.q = "";
+          ipsState.offset = 0;
+          $("#ip-search", view).value = "";
+          load();
+          $("#ip-search", view).focus();
+        });
+        for (const row of $$("tr[data-ip]", results)) onRowOpen(row, () => openIp(row.dataset.ip, load));
+        bindPager(results, total, ipsState, load);
+      },
+      load,
+    );
+  };
+  const search = debounce(load);
+  $("#ip-search", view).addEventListener("input", (e) => {
+    requests.cancel();
+    ipsState.q = e.target.value.trim();
+    ipsState.offset = 0;
+    search();
+  });
+  await load();
+}
+
+async function renderIpBans(view, tabs) {
+  const moderate = state.overview.access.moderate;
+  mount(
+    view,
+    html`
+      <div class="page-head">
+        <div>
+          <h1>Users</h1>
+          <p class="muted">
+            Addresses that can't register or sign in. Staff set bans here, from an address or through a raid action. A spread ban came from another ban, names it and is lifted together with it. Staff accounts and people from other instances are never caught, and private, loopback and shared addresses can't be banned.
+          </p>
+        </div>
+      </div>
+      ${tabs}
+      ${
+        moderate
+          ? html`<form class="card row ip-ban-form" id="ip-ban-form" data-action-form>
+              <label class="grow">Address<input name="ip" required maxlength="64" inputmode="text" autocomplete="off" spellcheck="false" placeholder="203.0.113.7" /></label>
+              <label class="grow">Reason<input name="reason" maxlength="512" placeholder="Optional, shown in this list" /></label>
+              <button class="btn danger" type="submit">Ban address</button>
+            </form>`
+          : ""
+      }
+      <div class="row list-controls">
+        <label class="grow list-search"
+          >Find banned addresses<input id="ip-ban-search" type="search" inputmode="text" spellcheck="false" placeholder="Start of an address, like 203.0.113." value="${ipBansState.q}" aria-controls="ip-ban-results"
+        /></label>
+        <label class="list-filter">Show<select id="ip-ban-kind">${options(IP_BAN_KINDS, ipBansState.kind)}</select></label>
+      </div>
+      <form class="card bulk-bar" id="ip-ban-bulk" data-action-form hidden>
+        <div class="row bulk-summary">
+          <strong id="ip-ban-count" role="status" aria-live="polite"></strong>
+          <button class="btn small ghost" type="button" id="ip-ban-clear">Clear selection</button>
+          <span class="grow"></span>
+          <button class="btn danger" type="submit" id="ip-ban-lift-selected">Lift bans</button>
+        </div>
+      </form>
+      <div class="list-status muted" id="ip-ban-status" role="status" aria-live="polite" hidden></div>
+      <div id="ip-ban-results"><div class="spinner">Loading…</div></div>
+    `,
+  );
+  const results = $("#ip-ban-results", view);
+  const bulk = $("#ip-ban-bulk", view);
+  const requests = latestList(view, results, $("#ip-ban-status", view));
+  let shown = [];
+  const syncBulk = () => {
+    const count = ipBansState.selected.size;
+    bulk.hidden = !count;
+    $("#ip-ban-count", view).textContent = `${plural(count, "ban")} selected`;
+    $("#ip-ban-lift-selected", view).textContent = `Lift ${plural(count, "ban")}`;
+    const boxes = $$("[data-select-ban]", results);
+    for (const box of boxes) box.checked = ipBansState.selected.has(box.dataset.selectBan);
+    const all = $("#ip-ban-select-page", results);
+    if (all) {
+      const checked = boxes.filter((box) => box.checked).length;
+      all.checked = boxes.length > 0 && checked === boxes.length;
+      all.indeterminate = checked > 0 && checked < boxes.length;
+    }
+  };
+  const kindBadge = (ban) =>
+    ban.propagated ? html`<span class="badge warn">Spread</span>` : html`<span class="badge">Set by staff</span>`;
+  const source = (ban) => {
+    if (!ban.origin_ban_id) return html`<span class="muted">None</span>`;
+    if (!ban.origin) return html`<span class="muted">Lifted ban ${ban.origin_ban_id}</span>`;
+    return ban.origin.ip
+      ? html`<button class="link-button" type="button" data-open-ip="${ban.origin.ip}"><code>${ban.origin.ip}</code></button>`
+      : ban.origin.user_id
+        ? html`<button class="link-button" type="button" data-open-user="${ban.origin.user_id}">Account ban</button>`
+        : html`<span class="muted">${ban.origin.reason}</span>`;
+  };
+  const account = (ban) =>
+    ban.user?.username
+      ? html`<button class="link-button ident" type="button" data-open-user="${ban.user.id}">${avatar(ban.user)}<span><strong>${userName(ban.user)}</strong><span class="muted">${userTag(ban.user)}</span></span></button>`
+      : ban.user
+        ? html`<span class="muted">Deleted account ${ban.user.id}</span>`
+        : ban.spread_count
+          ? html`<span class="muted">Spread to ${plural(ban.spread_count, "ban")}</span>`
+          : html`<span class="muted">None</span>`;
+  const load = async () => {
+    const params = new URLSearchParams({ kind: ipBansState.kind, q: ipBansState.q, limit: ipBansState.limit, offset: ipBansState.offset });
+    await requests.load(
+      `/admin/ips/bans?${params}`,
+      ({ bans, total, counts }) => {
+        shown = bans;
+        const kindSelect = $("#ip-ban-kind", view);
+        for (const option of kindSelect.options) {
+          const [, label] = IP_BAN_KINDS.find(([value]) => value === option.value);
+          const count = option.value === "explicit" ? counts.explicit : option.value === "spread" ? counts.spread : counts.explicit + counts.spread;
+          option.textContent = `${label} (${fmtNumber(count)})`;
+        }
+        mount(
+          results,
+          bans.length
+            ? html`<div class="table-wrap">
+                  <table class="ip-ban-table">
+                    <thead>
+                      <tr>
+                        ${moderate ? html`<th style="width:1%"><input type="checkbox" id="ip-ban-select-page" aria-label="Select every ban on this page" /></th>` : ""}
+                        <th>Address</th>
+                        <th>Kind</th>
+                        <th class="hide-sm">Account</th>
+                        <th class="hide-sm">Spread from</th>
+                        <th class="hide-sm">Banned</th>
+                        ${moderate ? html`<th><span class="visually-hidden">Actions</span></th>` : ""}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${bans.map(
+                        (ban) => html`<tr data-ban="${ban.id}">
+                          ${moderate ? html`<td data-select><input type="checkbox" data-select-ban="${ban.id}" aria-label="Select the ban on ${ban.ip}" /></td>` : ""}
+                          <td>
+                            <button class="link-button" type="button" data-open-ip="${ban.ip}"><code>${ban.ip}</code></button>
+                            <div class="muted ip-ban-reason">${ban.reason}</div>
+                          </td>
+                          <td>${kindBadge(ban)}</td>
+                          <td class="hide-sm">${account(ban)}</td>
+                          <td class="hide-sm">${source(ban)}</td>
+                          <td class="hide-sm"><span title="${fmtDate(ban.created_at)}">${fmtDay(ban.created_at)}</span></td>
+                          ${moderate ? html`<td><button class="btn small" type="button" data-lift-ban="${ban.id}">Lift ban</button></td>` : ""}
+                        </tr>`,
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                ${pager(total, ipBansState)}`
+            : ipBansState.q || ipBansState.kind !== "all"
+              ? emptyCard("No address bans match this search and filter.", "Show all address bans")
+              : moderate
+                ? emptyCard("No addresses are banned. Ban one here, or from an address in the IP addresses tab.", "Ban an address")
+                : emptyCard("No addresses are banned. Bans that moderators set show up here.", "Show addresses"),
+        );
+        $("[data-empty-action]", results)?.addEventListener("click", () => {
+          if (ipBansState.q || ipBansState.kind !== "all") {
+            ipBansState.q = "";
+            ipBansState.kind = "all";
+            ipBansState.offset = 0;
+            $("#ip-ban-search", view).value = "";
+            $("#ip-ban-kind", view).value = "all";
+            load();
+            $("#ip-ban-search", view).focus();
+            return;
+          }
+          if (moderate) $("#ip-ban-form [name=ip]", view)?.focus();
+          else location.hash = "#/users/ips";
+        });
+        for (const button of $$("[data-open-ip]", results)) button.addEventListener("click", () => openIp(button.dataset.openIp, load));
+        bindUserLinks(results);
+        for (const box of $$("[data-select-ban]", results))
+          box.addEventListener("change", () => {
+            if (box.checked) ipBansState.selected.add(box.dataset.selectBan);
+            else ipBansState.selected.delete(box.dataset.selectBan);
+            syncBulk();
+          });
+        $("#ip-ban-select-page", results)?.addEventListener("change", (event) => {
+          for (const box of $$("[data-select-ban]", results)) {
+            if (event.target.checked) ipBansState.selected.add(box.dataset.selectBan);
+            else ipBansState.selected.delete(box.dataset.selectBan);
+          }
+          syncBulk();
+        });
+        for (const button of $$("[data-lift-ban]", results))
+          button.addEventListener("click", async () => {
+            const ban = shown.find((entry) => entry.id === button.dataset.liftBan);
+            if (!(await confirmDialog({ title: `Lift the ban on ${ban.ip}?`, message: IP_LIFT_EFFECT, confirm: "Lift ban" }))) return;
+            if (!(await liftIpBansWithUndo(button, [ban]))) return;
+            ipBansState.selected.delete(ban.id);
+            load();
+          });
+        bindPager(results, total, ipBansState, load);
+        syncBulk();
+      },
+      load,
+    );
+  };
+  ipBansState.reload = () => view.isConnected && load();
+  $("#ip-ban-form", view)?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const ip = form.ip.value.trim();
+    const reason = form.reason.value.trim();
+    if (!(await confirmDialog({ title: `Ban ${ip}?`, message: IP_BAN_EFFECT, confirm: "Ban address" }))) return;
+    const done = await act($("button[type=submit]", form), () => api("/admin/ips/bans", { method: "POST", body: { ip, ...(reason ? { reason } : {}) } }), `${ip} is banned`);
+    if (!done) return;
+    form.reset();
+    load();
+  });
+  $("#ip-ban-clear", view).addEventListener("click", () => {
+    ipBansState.selected.clear();
+    syncBulk();
+  });
+  bulk.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const ids = [...ipBansState.selected];
+    if (!ids.length) return;
+    if (
+      !(await confirmDialog({
+        title: `Lift ${plural(ids.length, "address ban")}?`,
+        message: "People can register and sign in from these addresses again, and the bans that spread from them are lifted too.",
+        confirm: `Lift ${plural(ids.length, "ban")}`,
+      }))
+    )
+      return;
+    const known = new Map(shown.map((ban) => [ban.id, ban]));
+    if (!(await liftIpBansWithUndo($("#ip-ban-lift-selected", view), ids.map((id) => known.get(id) ?? { id })))) return;
+    ipBansState.selected.clear();
+    load();
+  });
+  const search = debounce(load);
+  $("#ip-ban-search", view).addEventListener("input", (event) => {
+    requests.cancel();
+    ipBansState.q = event.target.value.trim();
+    ipBansState.offset = 0;
+    ipBansState.selected.clear();
+    search();
+  });
+  $("#ip-ban-kind", view).addEventListener("change", (event) => {
+    ipBansState.kind = event.target.value;
+    ipBansState.offset = 0;
+    ipBansState.selected.clear();
     load();
   });
   await load();
+}
+
+async function openIp(ip, reload) {
+  const body = openDrawer(
+    ip,
+    html`
+      <div class="spinner">Loading…</div>
+    `,
+  );
+  if (!body) return;
+  let accounts, info;
+  const refresh = async () => {
+    [accounts, info] = await Promise.all([
+      api(`/admin/users?${new URLSearchParams({ ip, limit: 100 })}`),
+      api(`/admin/ips?${new URLSearchParams({ q: ip, limit: 100 })}`),
+    ]);
+  };
+  try {
+    await refresh();
+  } catch (e) {
+    if (!body.isConnected || $("#drawer").hidden || e.status === 401 || e.status === 499) return;
+    return mount(body, html`<p class="form-error">${e.message}</p>`);
+  }
+  if (!body.isConnected || $("#drawer").hidden) return;
+  const row = info.ips.find((entry) => entry.ip === ip);
+  const total = accounts.total;
+  mount(
+    body,
+    html`
+      <div class="card">
+        <div class="list">
+          <div class="list-item"><span class="grow muted">Address</span><code>${ip}</code></div>
+          <div class="list-item"><span class="grow muted">Accounts seen here</span><span class="num">${fmtNumber(total)}</span></div>
+          <div class="list-item"><span class="grow muted">Registered here</span><span class="num">${fmtNumber(row?.registrations ?? 0)}</span></div>
+          <div class="list-item"><span class="grow muted">Last seen</span><span>${fmtDate(row?.last_seen)}</span></div>
+          <div class="list-item"><span class="grow muted">Status</span>${row?.ban_id ? html`<span class="badge danger">Banned</span>` : html`<span>Allowed</span>`}</div>
+        </div>
+      </div>
+      ${
+        total && removalActions().length
+          ? html`<form class="card stack" id="ip-remove" data-action-form>
+              <h3>Remove every account on this address</h3>
+              ${removalOptions("ip-remove")}
+              ${row?.ban_id || !state.overview.access.moderate ? "" : html`<label class="toggle"><input type="checkbox" name="ban_ip" checked /><span>Ban this address<span class="hint">Nobody can register or sign in from it afterwards.</span></span></label>`}
+              <div class="form-actions"><button class="btn danger" type="submit">Remove ${plural(total, "account")}</button></div>
+            </form>`
+          : ""
+      }
+      <div class="row">
+        ${
+          !state.overview.access.moderate
+            ? ""
+            : row?.ban_id
+              ? html`<button class="btn" type="button" id="ip-lift">Lift the ban on this address</button>`
+              : html`<button class="btn danger" type="button" id="ip-ban">Ban this address</button>`
+        }
+        <a class="btn ghost" href="#/users" id="ip-accounts">Show these accounts in Users</a>
+      </div>
+      <section class="card stack">
+        <h3>Accounts (${fmtNumber(total)})</h3>
+        ${
+          accounts.users.length
+            ? html`<div class="list">
+                ${accounts.users.map(
+                  (u) => html`<div class="list-item">
+                    ${avatar(u)}
+                    <div class="grow"><strong>${userName(u)}</strong> <span class="muted">${userTag(u)} · joined ${fmtDay(u.created_at)}</span></div>
+                    ${userBadges(u)}
+                  </div>`,
+                )}
+              </div>
+              ${total > accounts.users.length ? html`<p class="muted">Showing the newest ${fmtNumber(accounts.users.length)} of ${fmtNumber(total)}.</p>` : ""}`
+            : html`<p class="muted" style="margin:0">No accounts use this address anymore.</p>`
+        }
+      </section>
+    `,
+  );
+  const reopen = () => {
+    reload?.();
+    closeDrawer({ discard: true });
+    openIp(ip, reload);
+  };
+  $("#ip-accounts", body).addEventListener("click", (event) => {
+    event.preventDefault();
+    usersState.q = ip;
+    usersState.offset = 0;
+    usersState.selected.clear();
+    closeDrawer({ discard: true });
+    if (location.hash === "#/users") route();
+    else location.hash = "#/users";
+  });
+  const removeForm = $("#ip-remove", body);
+  if (removeForm) {
+    const actionSelect = $("[name=action]", removeForm);
+    const syncAction = () => {
+      const box = $("[name=delete_messages]", removeForm);
+      if (!box) return;
+      box.disabled = actionSelect.value === "delete";
+      if (box.disabled) box.checked = true;
+    };
+    actionSelect.addEventListener("change", syncAction);
+    syncAction();
+    removeForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = $("button[type=submit]", removeForm);
+      const banIp = !!removeForm.ban_ip?.checked;
+      const choice = readRemovalOptions(removeForm);
+      const selection = await act(button, () => api(`/admin/users/bulk?${new URLSearchParams({ ip })}`));
+      if (!selection) return;
+      const ids = selection.ids.filter((id) => id !== state.me.id);
+      const skippedSelf = ids.length < selection.ids.length ? " Your own account is on this address and is skipped." : "";
+      if (!ids.length && !banIp) return toast("Only your own account is on this address.", "error");
+      if (!await confirmDialog({ title: removalTitle(choice, ids.length), message: `${describeRemoval(choice)}${banIp ? ` ${ip} is banned too.` : ""}${skippedSelf}`, confirm: removalLabel(choice, ids.length) })) return;
+      const label = button.textContent;
+      const totals = await act(button, async () => {
+        if (banIp) await api("/admin/ips/bans", { method: "POST", body: { ip } });
+        return ids.length
+          ? await runBulkRemoval(ids, choice, (done, all) => {
+              button.textContent = `Working… ${fmtNumber(done)} of ${fmtNumber(all)}`;
+            })
+          : { processed: 0, skipped: 0, messages: 0 };
+      });
+      button.textContent = label;
+      if (!totals) return;
+      toast(`${removalSummary(choice.action, totals)}${banIp ? `, ${ip} banned` : ""}`);
+      reopen();
+    });
+  }
+  $("#ip-ban", body)?.addEventListener("click", async (event) => {
+    if (!(await confirmDialog({ title: `Ban ${ip}?`, message: IP_BAN_EFFECT, confirm: "Ban address" }))) return;
+    const done = await act(event.currentTarget, () => api("/admin/ips/bans", { method: "POST", body: { ip } }), `${ip} is banned`);
+    if (done) reopen();
+  });
+  $("#ip-lift", body)?.addEventListener("click", async (event) => {
+    if (!(await confirmDialog({ title: `Lift the ban on ${ip}?`, message: IP_LIFT_EFFECT, confirm: "Lift ban" }))) return;
+    if (await liftIpBansWithUndo(event.currentTarget, [{ id: row.ban_id }])) reopen();
+  });
 }
 
 function userBadges(u) {
@@ -1484,7 +2481,7 @@ function userBadges(u) {
         <span class="badge accent">Operator</span>
       `,
     );
-  else if (hasRight(u.rights, 7) || hasRight(u.rights, 2))
+  else if ([2, 7, 51, 52, 53, 54, 55, 56].some((bit) => hasRight(u.rights, bit)))
     badges.push(
       html`
         <span class="badge accent">Staff</span>
@@ -1508,8 +2505,13 @@ function userBadges(u) {
         <span class="badge info">Bot</span>
       `,
     );
+  if (u.suspended_until && new Date(u.suspended_until) > new Date())
+    badges.push(html`<span class="badge danger" title="Until ${fmtDate(u.suspended_until)}">Suspended</span>`);
+  if (u.join_status === "pending") badges.push(html`<span class="badge warn">Waiting for approval</span>`);
+  if (u.join_status === "rejected") badges.push(html`<span class="badge danger">Rejected</span>`);
   if (u.tag && u.tag !== "none") badges.push(nameTag(u.tag, u.bot));
-  if (!u.verified && !u.bot)
+  if (u.federated_instance) badges.push(html`<span class="badge info">From ${u.federated_instance}</span>`);
+  else if (!u.verified && !u.bot)
     badges.push(
       html`
         <span class="badge warn">Unverified</span>
@@ -1524,22 +2526,42 @@ function pager(total, st) {
   const from = st.offset + 1;
   const to = Math.min(st.offset + st.limit, total);
   return html`<div class="pager">
-        <span class="muted">${fmtNumber(from)}–${fmtNumber(to)} of ${fmtNumber(total)}</span>
+        <span class="muted num">${fmtNumber(from)} to ${fmtNumber(to)} of ${fmtNumber(total)}</span>
         <div class="row">
-            <button class="btn small" data-page="prev" ${st.offset === 0 ? raw("disabled") : ""}>Previous</button>
-            <button class="btn small" data-page="next" ${to >= total ? raw("disabled") : ""}>Next</button>
+            <button class="btn small" type="button" data-page="prev" ${st.offset === 0 ? raw("disabled") : ""}>Previous</button>
+            <button class="btn small" type="button" data-page="next" ${to >= total ? raw("disabled") : ""}>Next</button>
         </div>
     </div>`;
 }
 
+const pageCursors = new WeakMap();
+function pageQuery(st, params) {
+  const signature = params.toString();
+  const known = pageCursors.get(st);
+  const cursors = known?.signature === signature ? known.at : new Map();
+  pageCursors.set(st, { signature, at: cursors });
+  const offset = st.offset;
+  const after = offset ? cursors.get(offset) : undefined;
+  if (after) params.set("after", after);
+  else params.set("offset", offset);
+  return (next) => {
+    if (next) cursors.set(offset + st.limit, next);
+  };
+}
+
 function bindPager(root, total, st, load) {
+  const turn = async (direction) => {
+    await load();
+    const target = $(`[data-page="${direction}"]:not(:disabled)`, root) ?? $("[data-page]:not(:disabled)", root);
+    target?.focus();
+  };
   $(`[data-page="prev"]`, root)?.addEventListener("click", () => {
     st.offset = Math.max(0, st.offset - st.limit);
-    load();
+    turn("prev");
   });
   $(`[data-page="next"]`, root)?.addEventListener("click", () => {
     if (st.offset + st.limit < total) st.offset += st.limit;
-    load();
+    turn("next");
   });
 }
 
@@ -1587,7 +2609,7 @@ async function openUser(id, reload) {
     [u, badges, standing, catalog] = await Promise.all([
       api(`/admin/users/${id}`),
       api("/admin/badges"),
-      api(`/admin/users/${id}/violations`),
+      state.overview.access.reports ? api(`/admin/users/${id}/violations`) : null,
       getProfileCatalog(),
     ]);
   } catch (e) {
@@ -1619,8 +2641,14 @@ async function openUser(id, reload) {
                 </select></label
             ><span class="hint">Showing up to 100 matching items.</span>
         </div>`;
-  const isOperator = state.overview.access.operator;
+  const access = state.overview.access;
+  const isOperator = access.operator;
   const isSelf = u.id === state.me.id;
+  const home = u.federated_instance;
+  const federationLink = isOperator
+    ? html`<a href="#/federation">Federation page</a>`
+    : "Federation page, which needs the operator right";
+  const editsAccount = !home && (access.manage_users || access.support || (access.moderate && !isSelf) || isOperator);
 
   mount(
     body,
@@ -1634,18 +2662,120 @@ async function openUser(id, reload) {
                 </div>
             </div>
             ${userBadges(u)}
-            ${isOperator && !u.bot && !u.system ? html`<a class="btn" href="#/official/${u.id}">Message as Official</a>` : ""}
-            <div class="card">
+            <div class="row">
+              ${isOperator && !u.bot && !u.system && !home ? html`<a class="btn" href="#/official/${u.id}">Message as Official</a>` : ""}
+              ${access.audit ? html`<a class="btn ghost" href="#/audit" id="user-audit">Staff actions on this account</a>` : ""}
+            </div>
+            ${
+              home
+                ? html`<div class="card stack" id="user-home">
+                      <h3>Account on ${home}</h3>
+                      <p class="muted" style="margin:0">
+                          This person's account lives on ${home}, and this instance keeps a copy because they share a server or a DM with someone here. ${home} owns their profile and
+                          account, so their name, avatar, bio, badges and settings can only change there and are read-only here. You can disable or suspend the copy on this
+                          instance, or block them or ${home} on the ${federationLink}.
+                      </p>
+                      <div class="list">
+                          <div class="list-item"><span class="grow muted">Home instance</span><span>${home}</span></div>
+                          <div class="list-item"><span class="grow muted">Federated ID</span>${u.canonical ? html`<code>${u.canonical}</code>` : html`<span class="muted">Unknown</span>`}</div>
+                          <div class="list-item"><span class="grow muted">Created on ${home}</span><span>${fmtDate(u.created_at)}</span></div>
+                          <div class="list-item"><span class="grow muted">Display name</span><span>${u.global_name || "Not set"}</span></div>
+                          <div class="list-item"><span class="grow muted">Pronouns</span><span>${u.pronouns || "Not set"}</span></div>
+                      </div>
+                      ${u.bio ? html`<p style="margin:0;white-space:pre-wrap">${u.bio}</p>` : ""}
+                  </div>
+                  <form id="shadow-form" class="card stack">
+                      <h3>On this instance</h3>
+                      <label class="toggle"
+                          ><input type="checkbox" name="disabled" ${u.disabled ? raw("checked") : ""} /><span
+                              >Disabled here<span class="hint">Refuses what they send through federation to servers and DMs hosted here, such as messages and reactions. Their account on ${home} is not affected.</span></span
+                          ></label
+                      >
+                      <div class="form-actions"><button class="btn primary" type="submit">Save</button></div>
+                  </form>`
+                : ""
+            }
+            <div class="card" ${home ? raw("hidden") : ""}>
                 <div class="list">
                     <div class="list-item"><span class="grow muted">Email</span><span>${u.email || "—"}</span></div>
                     <div class="list-item"><span class="grow muted">Registered</span><span>${fmtDate(u.created_at)}</span></div>
                     <div class="list-item"><span class="grow muted">Active sessions</span><span>${fmtNumber(u.session_count)}</span></div>
+                    <div class="list-item"><span class="grow muted">Registration IP</span>${u.registration_ip ? html`<code>${u.registration_ip}</code>` : html`<span class="muted">Not recorded</span>`}</div>
                 </div>
             </div>
+            <section class="card stack" id="ips-card" ${home ? raw("hidden") : ""}>
+                <h3>IP addresses (${fmtNumber(u.ips?.length ?? 0)})</h3>
+                ${
+                  u.ips?.length
+                    ? html`<div class="list">
+                          ${u.ips.map(
+                            (entry) => html`<div class="list-item">
+                                <div class="grow">
+                                    <code>${entry.ip}</code>
+                                    ${entry.ban_id ? html` <span class="badge danger">Banned</span>` : ""}
+                                    <div class="muted">
+                                        ${[
+                                          entry.registration ? "Registered here" : "",
+                                          entry.sessions ? plural(entry.sessions, "session") : "",
+                                          `last seen ${fmtDate(entry.last_seen)}`,
+                                          plural(entry.accounts, "account"),
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" · ")}
+                                    </div>
+                                </div>
+                                <button class="btn small" type="button" data-open-ip="${entry.ip}">Open address</button>
+                            </div>`,
+                          )}
+                      </div>`
+                    : html`<p class="muted" style="margin:0">No addresses recorded. Accounts made before addresses were recorded only show the addresses of their current sessions.</p>`
+                }
+            </section>
+            ${
+              !home && (u.join_reason || u.join_status)
+                ? html`<div class="card stack" id="user-join">
+                      <h3>Why they want to join</h3>
+                      ${u.join_reason ? html`<p class="automod-reason" style="margin:0;white-space:pre-wrap">${u.join_reason}</p>` : html`<p class="muted" style="margin:0">No reason given.</p>`}
+                      ${
+                        access.moderate && (u.join_status === "pending" || u.join_status === "rejected")
+                          ? html`<div class="row">
+                                <button class="btn small primary" type="button" data-join="approved">Approve account</button>
+                                ${u.join_status === "pending" ? html`<button class="btn small danger" type="button" data-join="rejected">Reject account</button>` : ""}
+                            </div>`
+                          : ""
+                      }
+                  </div>`
+                : ""
+            }
+            ${
+              u.suspended_until && new Date(u.suspended_until) > new Date()
+                ? html`<div class="card stack" id="user-suspension">
+                      <h3>Suspended</h3>
+                      <p class="muted" style="margin:0">${home ? "Can't act on this instance" : "Can't sign in"} until ${fmtDate(u.suspended_until)}. The suspension lifts by itself then.</p>
+                      ${access.moderate ? html`<div class="row"><button class="btn small" type="button" data-lift ${isSelf ? raw("disabled") : ""}>Lift suspension now</button></div>` : ""}
+                  </div>`
+                : ""
+            }
 
-            <form id="user-form" class="card stack">
-                <h3>Profile & account</h3>
-                <label>Username<input name="username" value="${u.username}" minlength="2" maxlength="32" required /></label>
+            ${
+              home || access.manage_users
+                ? ""
+                : html`<div class="card">
+                      <h3>Profile</h3>
+                      <div class="list">
+                          <div class="list-item"><span class="grow muted">Display name</span><span>${u.global_name || html`<span class="muted">Not set</span>`}</span></div>
+                          <div class="list-item"><span class="grow muted">Pronouns</span><span>${u.pronouns || html`<span class="muted">Not set</span>`}</span></div>
+                          <div class="list-item"><span class="grow muted">Bio</span><span style="white-space:pre-wrap;text-align:right">${u.bio || html`<span class="muted">Not set</span>`}</span></div>
+                      </div>
+                  </div>`
+            }
+            ${
+              editsAccount
+                ? html`<form id="user-form" class="card stack">
+                <h3>${access.manage_users ? "Profile & account" : "Account"}</h3>
+                ${
+                  access.manage_users
+                    ? html`<label>Username<input name="username" value="${u.username}" minlength="2" maxlength="32" required /></label>
                 <label>Pronouns<input name="pronouns" value="${u.pronouns ?? ""}" maxlength="40" /></label>
                 <div class="form-grid">
                     ${imageField("avatar", "Avatar", u.avatar)} ${imageField("banner", "Profile banner", u.banner)}
@@ -1707,13 +2837,19 @@ async function openUser(id, reload) {
                               : ""
                           }</p>`
                     }
-                </div>
-                <label class="toggle"><input type="checkbox" name="verified" ${u.verified ? raw("checked") : ""} /><span>Email verified</span></label>
-                <label class="toggle"
+                </div>`
+                    : ""
+                }
+                ${access.support ? html`<label class="toggle"><input type="checkbox" name="verified" ${u.verified ? raw("checked") : ""} /><span>Email verified</span></label>` : ""}
+                ${
+                  access.moderate
+                    ? html`<label class="toggle"
                     ><input type="checkbox" name="disabled" ${u.disabled ? raw("checked") : ""} ${isSelf ? raw("disabled") : ""} /><span
                         >Account disabled<span class="hint">Blocks sign-in and API access and ends their sessions. Reversible.</span></span
                     ></label
-                >
+                >`
+                    : ""
+                }
                 ${
                   isOperator
                     ? html`
@@ -1737,11 +2873,19 @@ async function openUser(id, reload) {
                     : ""
                 }
                 <div class="form-actions"><button class="btn primary" type="submit">Save user</button></div>
-            </form>
+            </form>`
+                : ""
+            }
 
-            <div class="card stack" id="standing-card"></div>
-            <div class="card stack" id="security-card"></div>
-            <div class="card stack" id="sessions-card"></div>
+            ${
+              home
+                ? ""
+                : html`<div class="card stack" id="staff-roles-card"></div>
+                      ${access.reports ? html`<div class="card stack" id="standing-card"></div>` : ""}
+                      <div class="card stack" id="security-card"></div>
+                      <div class="card stack" id="sessions-card"></div>
+                      <div class="card stack" id="invites-card"></div>`
+            }
 
             ${
               u.guilds.length
@@ -1770,13 +2914,25 @@ async function openUser(id, reload) {
                 ? html`<div class="card">
                           <h3>Instance bans</h3>
                           <div class="list">
-                              ${u.instance_bans.map((b) => html`<div class="list-item"><span class="grow">${b.reason}</span><span class="muted">${fmtDay(b.created_at)}</span></div>`)}
+                              ${u.instance_bans.map(
+                                (b) =>
+                                    html`<div class="list-item"><span class="grow">${b.reason}${b.spread ? html`<span class="muted"> · spread automatically</span>` : ""}</span><span class="muted">${fmtDay(b.created_at)}</span>${access.moderate ? html`<button class="btn small ghost" data-lift-ban="${b.id}" type="button">Lift ban</button>` : ""}</div>`,
+                            )}
                           </div>
                       </div>`
                 : ""
             }
             ${
-              !isSelf
+              home && access.manage_users
+                ? html`<div class="card danger-zone stack">
+                      <h3>Danger zone</h3>
+                      <p class="muted" style="margin:0">
+                          Deletes this instance's copy of the account with its messages, DMs and memberships here. Their account on ${home} stays. The copy comes back if they
+                          talk to someone here again, so block them on the ${federationLink} to keep them out.
+                      </p>
+                      <div><button class="btn danger" id="ban-user" type="button">Delete this copy</button></div>
+                  </div>`
+                : !home && !isSelf && access.manage_users
                 ? html`
                     <div class="card danger-zone stack">
                       <h3>Danger zone</h3>
@@ -1800,15 +2956,87 @@ async function openUser(id, reload) {
         `,
   );
 
-  import("/admin/user-customization.js")
-    .then(({ mountUserCustomization }) => {
-      if (body.isConnected && !$("#drawer").hidden) mountUserCustomization(body, u, { api, toast });
-    })
-    .catch(() => toast("Could not load account customization", "err"));
-  $("#user-form").addEventListener("submit", async (e) => {
+  if (!home)
+    import("/admin/user-customization.js")
+      .then(({ mountUserCustomization }) => {
+        if (body.isConnected && !$("#drawer").hidden) mountUserCustomization(body, u, { api, toast, editable: access.manage_users });
+      })
+      .catch(() => toast("Could not load account customization", "error"));
+  $("#user-audit", body)?.addEventListener("click", (event) => {
+    event.preventDefault();
+    for (const key of Object.keys(staffAuditState)) staffAuditState[key] = "";
+    if (!closeDrawer()) return;
+    staffAuditState.target_id = u.id;
+    if (location.hash === "#/audit") route();
+    else location.hash = "#/audit";
+  });
+  $("#shadow-form", body)?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const form = e.currentTarget;
-    const patch = {
+    const saved = await act(
+      $("button[type=submit]", form),
+      () => api(`/admin/users/${u.id}`, { method: "PATCH", body: { disabled: form.disabled.checked } }),
+      form.disabled.checked ? "Disabled on this instance" : "Enabled on this instance",
+    );
+    if (saved && form.isConnected && !$("#drawer").hidden && !form.dataset.dirty) {
+      reload?.();
+      openUser(u.id, reload);
+    }
+  });
+  for (const button of $$("[data-join]", body))
+    button.addEventListener("click", async () => {
+      const join_status = button.dataset.join;
+      if (join_status === "rejected" && !await confirmDialog({ title: "Reject this account?", message: "It can't sign in until you approve it.", confirm: "Reject account" })) return;
+      const done = await act(
+        button,
+        () => api(`/admin/users/${u.id}`, { method: "PATCH", body: { join_status } }),
+        join_status === "approved" ? "Account approved" : "Account rejected",
+      );
+      if (done === undefined) return;
+      reload?.();
+      openUser(u.id, reload);
+    });
+  for (const button of $$("[data-lift-ban]", body))
+    button.addEventListener("click", async () => {
+      if (
+        !(await confirmDialog({
+          title: `Lift this ban on ${userName(u)}?`,
+          message: "They can sign in and register again, and the bans that spread from this one are lifted too. Lifting can't be undone from here.",
+          confirm: "Lift ban",
+        }))
+      )
+        return;
+      const done = await act(button, () => api(`/admin/users/${u.id}/instance-bans/${button.dataset.liftBan}`, { method: "DELETE" }), "Ban lifted");
+      if (done === undefined) return;
+      reload?.();
+      openUser(u.id, reload);
+    });
+  $("[data-lift]", body)?.addEventListener("click", async (e) => {
+    const until = u.suspended_until;
+    const done = await act(e.currentTarget, () => api(`/admin/users/${u.id}`, { method: "PATCH", body: { suspended_until: null } }));
+    if (done === undefined) return;
+    toast(`${userName(u)} can sign in again`, "ok", {
+      action: {
+        label: "Undo",
+        run: async () => {
+          if (new Date(until) <= new Date()) return toast("The suspension would already have ended, so it wasn't restored.", "error");
+          const restored = await act(null, () => api(`/admin/users/${u.id}`, { method: "PATCH", body: { suspended_until: until } }), `Suspended until ${fmtDate(until)} again`);
+          if (restored === undefined) return;
+          reload?.();
+          if (!$("#drawer").hidden && $("#drawer-body .ident code")?.textContent === u.id) openUser(u.id, reload);
+        },
+      },
+    });
+    reload?.();
+    openUser(u.id, reload);
+  });
+  $("#user-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const patch = {};
+    if (access.support) patch.verified = form.verified.checked;
+    if (access.moderate && !isSelf) patch.disabled = form.disabled.checked;
+    if (access.manage_users) Object.assign(patch, {
       username: form.username.value,
       pronouns: form.pronouns.value,
       accent_color: form.accent_default.checked
@@ -1821,10 +3049,10 @@ async function openUser(id, reload) {
           ),
       global_name: form.global_name.value,
       bio: form.bio.value,
-      verified: form.verified.checked,
       tag: form.tag.value,
-    };
+    });
     // keep the order badges were originally given in, appending new ones
+    if (access.manage_users) {
     for (const field of ["avatar_decoration_sku_id", "nameplate_sku_id"]) {
       if (form.elements[field].value !== (u[field] ?? ""))
         patch[field] = form.elements[field].value || null;
@@ -1844,7 +3072,7 @@ async function openUser(id, reload) {
     ];
     if (JSON.stringify(nextBadges) !== JSON.stringify(u.badge_ids ?? []))
       patch.badge_ids = nextBadges;
-    if (!isSelf) patch.disabled = form.disabled.checked;
+    }
     if (isOperator) {
       let rights = BigInt(u.rights || 0);
       for (const box of $$("[data-right]", form)) {
@@ -1856,7 +3084,7 @@ async function openUser(id, reload) {
     const saved = await act(
       $("button[type=submit]", form),
       async () => {
-        await imagePatch(form, ["avatar", "banner"], patch);
+        if (access.manage_users) await imagePatch(form, ["avatar", "banner"], patch);
         return api(`/admin/users/${u.id}`, { method: "PATCH", body: patch });
       },
       "User updated",
@@ -1883,14 +3111,15 @@ async function openUser(id, reload) {
     );
 
   const syncTag = () => {
-    const tag = $("#user-form").tag.value;
+    const tag = $("#user-form")?.tag?.value;
+    if (!tag) return;
     mount($("#tag-preview"), nameTag(tag, u.bot));
     $("#tag-hint").textContent =
       tag === "verified_bot" && !u.bot
         ? "Verified Bot only shows on bot accounts. This is a regular user, so their name will show no tag."
         : (USER_TAGS.find(([k]) => k === tag)?.[2] ?? "");
   };
-  $("#user-form").tag.addEventListener("change", syncTag);
+  $("#user-form")?.tag?.addEventListener("change", syncTag);
   syncTag();
 
   for (const btn of $$("[data-guild]", body))
@@ -1906,14 +3135,18 @@ async function openUser(id, reload) {
                     <h3>Account standing</h3>
                     <span class="badge ${tone}" style="font-size:12px;padding:3px 10px"><span class="dot"></span>${label}</span>
                 </div>
-                <label
+                ${
+                  access.moderate
+                    ? html`<label
                     >Standing<span class="hint"
                         >What the user sees on their Account Standing page. Automatic goes down one step per active violation (suspended for disabled accounts).</span
                     ><select name="standing">
                         <option value="">Automatic (${standingOf(standing.standing.automatic)[1].toLowerCase()})</option>
                         ${options(STANDINGS, standing.standing.override ?? "")}
                     </select></label
-                >
+                >`
+                    : ""
+                }
                 <div class="stack">
                     <h3>Violations (${standing.violations.length})</h3>
                     ${
@@ -1970,7 +3203,9 @@ async function openUser(id, reload) {
                                               Issued ${fmtDate(v.created_at)}${v.issued_by ? html` by ${userName(v.issued_by)}` : ""} ·
                                               ${v.permanent ? "Permanent" : html`${v.active || new Date(v.expires_at) > new Date() ? "Expires" : "Expired"} ${fmtDate(v.expires_at)}`}
                                           </div>
-                                          <div class="row" style="justify-content:flex-end">
+                                          ${
+                                            access.moderate
+                                              ? html`<div class="row" style="justify-content:flex-end">
                                               ${
                                                 v.appeal_status === 1
                                                   ? html`
@@ -1980,7 +3215,9 @@ async function openUser(id, reload) {
                                                   : ""
                                               }
                                               <button class="btn small ghost" type="button" data-remove-violation>Remove</button>
-                                          </div>
+                                          </div>`
+                                              : ""
+                                          }
                                       </div>`,
                           )
                         : html`
@@ -1988,7 +3225,9 @@ async function openUser(id, reload) {
                           `
                     }
                 </div>
-                <details class="stack">
+                ${
+                  access.moderate
+                    ? html`<details class="stack">
                     <summary class="btn small" style="width:max-content">Add violation</summary>
                     <form id="violation-form" class="stack" style="margin-top:12px">
                         <label
@@ -2019,11 +3258,13 @@ async function openUser(id, reload) {
                         <p class="muted" style="margin:0">This records the violation and its effect on their standing. To actually restrict the account, disable it above.</p>
                         <div class="form-actions"><button class="btn danger" type="submit">Add violation</button></div>
                     </form>
-                </details>
+                </details>`
+                    : ""
+                }
             `,
     );
 
-    card.querySelector("[name=standing]").addEventListener("change", async (e) => {
+    card.querySelector("[name=standing]")?.addEventListener("change", async (e) => {
       const value = e.target.value === "" ? null : Number(e.target.value);
       const saved = await act(
         e.target,
@@ -2054,9 +3295,9 @@ async function openUser(id, reload) {
             renderStanding();
           }
         });
-      $("[data-remove-violation]", row).addEventListener("click", async (e) => {
+      $("[data-remove-violation]", row)?.addEventListener("click", async (e) => {
         if (
-          !confirm("Remove this violation completely? Use Overturn instead to keep a record of it.")
+          !await confirmDialog({ title: "Remove this violation?", message: "It's deleted with no record left. Use Overturn instead to keep a record of it.", confirm: "Remove violation" })
         )
           return;
         const next = await act(
@@ -2071,7 +3312,7 @@ async function openUser(id, reload) {
       });
     }
 
-    $("#violation-form", card).addEventListener("submit", async (e) => {
+    $("#violation-form", card)?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const form = e.currentTarget;
       const payload = {
@@ -2093,21 +3334,26 @@ async function openUser(id, reload) {
       }
     });
   };
-  renderStanding();
-  renderUserSecurity(u);
-  renderUserSessions(u);
+  if (!home) {
+    if (standing) renderStanding();
+    renderUserStaffRoles(u);
+    renderUserSecurity(u);
+    renderUserSessions(u);
+    renderUserInvites(u);
+  }
+  for (const button of $$("[data-open-ip]", body)) button.addEventListener("click", () => openIp(button.dataset.openIp, reload));
 
   $("#ban-persist")?.addEventListener("change", (e) => {
     $("#ban-user").textContent = e.target.checked ? "Delete & ban user" : "Delete user";
   });
   $("#ban-user")?.addEventListener("click", async (e) => {
-    const ban = $("#ban-persist").checked;
+    const ban = !home && $("#ban-persist").checked;
     if (
-      !confirm(`Permanently delete${ban ? " and ban" : ""} ${userName(u)}? This can't be undone.`)
+      !await confirmDialog({ title: home ? `Delete this copy of ${userName(u)}?` : `Delete ${userName(u)}${ban ? " and ban them" : ""}?`, message: home ? `Their messages, DMs and memberships here go with it. Their account on ${home} stays.` : `The account, its messages, DMs and memberships are deleted and owned servers go to the next-highest member.${ban ? " They can't register again." : ""} This can't be undone.`, confirm: home ? "Delete copy" : ban ? "Delete and ban" : "Delete user" })
     )
       return;
     const reason =
-      $("#ban-reason").value.trim() ||
+      $("#ban-reason")?.value.trim() ||
       `${ban ? "Banned" : "Deleted"} from the admin dashboard by ${state.me.username}`;
     const done = await act(
       e.currentTarget,
@@ -2119,6 +3365,59 @@ async function openUser(id, reload) {
       closeDrawer();
       reload?.();
     }
+  });
+}
+
+async function renderUserStaffRoles(u) {
+  const card = $("#staff-roles-card");
+  if (!card) return;
+  if (!state.overview.access.users) return card.remove();
+  let held, catalog;
+  try {
+    [held, catalog] = await Promise.all([
+      api(`/admin/users/${u.id}/staff-roles`),
+      state.overview.access.staff ? api("/admin/staff/roles") : null,
+    ]);
+  } catch (e) {
+    if (e.status === 401 || e.status === 499) return;
+    return mount(card, html`<h3>Staff roles</h3><p class="form-error">${e.message}</p>`);
+  }
+  if (!card.isConnected) return;
+  const heldIds = new Set(held.roles.map((role) => role.id));
+  const locked = (role) => catalog.level != null && role.position >= catalog.level;
+  mount(
+    card,
+    html`
+      <h3>Staff roles</h3>
+      ${held.roles.length ? html`<div class="badges">${held.roles.map(staffRoleBadge)}</div>` : html`<p class="muted" style="margin:0">No staff roles</p>`}
+      ${
+        catalog?.roles.length
+          ? html`<form id="staff-roles-form" class="stack">
+              <div class="checks">
+                ${catalog.roles.map(
+                  (role) => html`<label class="toggle"
+                    ><input type="checkbox" name="role" value="${role.id}" ${heldIds.has(role.id) ? raw("checked") : ""} ${locked(role) ? raw("disabled") : ""} /><span
+                      >${role.name}${locked(role) ? html`<span class="hint">At or above your own role</span>` : ""}</span
+                    ></label
+                  >`,
+                )}
+              </div>
+              <div class="form-actions"><button class="btn primary" type="submit">Save staff roles</button></div>
+            </form>`
+          : ""
+      }
+    `,
+  );
+  const form = $("#staff-roles-form", card);
+  form?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const role_ids = $$("input[name=role]:checked", form).map((box) => box.value);
+    const saved = await act(
+      $("button[type=submit]", form),
+      () => api(`/admin/users/${u.id}/staff-roles`, { method: "PUT", body: { role_ids } }),
+      "Staff roles saved",
+    );
+    if (saved) renderUserStaffRoles(u);
   });
 }
 
@@ -2166,14 +3465,16 @@ async function renderUserSecurity(u) {
                         </div>
                     </div>
                     ${
-                      mfa.mfa_enabled && !isSelf
+                      mfa.mfa_enabled && !isSelf && state.overview.access.support
                         ? html`
                             <button class="btn small" id="mfa-reset" type="button">Turn off 2FA</button>
                           `
                         : ""
                     }
                 </div>
-                <div class="list-item">
+                ${
+                  state.overview.access.support
+                    ? html`<div class="list-item">
                     <div class="grow">
                         <strong>Password</strong>
                         <div class="muted">
@@ -2187,7 +3488,9 @@ async function renderUserSecurity(u) {
                           `
                         : ""
                     }
-                </div>
+                </div>`
+                    : ""
+                }
             </div>
             <div id="reset-result" hidden></div>
         `,
@@ -2195,9 +3498,7 @@ async function renderUserSecurity(u) {
 
   $("#mfa-reset", card)?.addEventListener("click", async (e) => {
     if (
-      !confirm(
-        `Turn off two-factor for ${userName(u)}? Their authenticator app, security keys and backup codes stop working, and they can sign in with only their password.`,
-      )
+      !await confirmDialog({ title: `Turn off two-factor for ${userName(u)}?`, message: "Their authenticator app, security keys and backup codes stop working, and they can sign in with only their password.", confirm: "Turn off two-factor" })
     )
       return;
     const done = await act(
@@ -2270,6 +3571,413 @@ async function renderUserSecurity(u) {
   });
 }
 
+const invitesState = { state: "all", q: "", offset: 0, limit: 50 };
+const INVITE_STATES = {
+  active: html`<span class="badge ok">Working</span>`,
+  revoked: html`<span class="badge danger">Revoked</span>`,
+  expired: html`<span class="badge">Expired</span>`,
+  used_up: html`<span class="badge">Used up</span>`,
+};
+const INVITE_DURATIONS = [
+  [0, "Never"],
+  [3600, "1 hour"],
+  [86400, "1 day"],
+  [604800, "7 days"],
+  [2592000, "30 days"],
+  [7776000, "90 days"],
+];
+const inviteLink = (code) => `${location.origin}/register?instance_invite=${encodeURIComponent(code)}`;
+const inviteUses = (invite) =>
+  `${fmtNumber(invite.uses)} of ${invite.max_uses ? fmtNumber(invite.max_uses) : "unlimited"}`;
+const inviteUserLink = (u) =>
+  u?.username
+    ? html`<button class="btn small ghost" type="button" data-open-user="${u.id}">${userName(u)}</button>${u.disabled ? html` <span class="badge danger">Disabled</span>` : ""}`
+    : html`<span class="muted">${u?.id ?? "Deleted account"}</span>`;
+const bindUserLinks = (root) => {
+  for (const button of $$("[data-open-user]", root))
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openUser(button.dataset.openUser);
+    });
+};
+
+async function renderInstanceInvites(view) {
+  mount(
+    view,
+    html`
+            <div class="page-head">
+                <div>
+                    <h1>Instance invites</h1>
+                    <p class="muted" id="invites-intro">Codes that let people make an account. Members make their own from User Settings, and staff invites don't count against anyone.</p>
+                </div>
+                ${state.overview.access.manage_users ? html`<button class="btn primary" id="new-instance-invite" type="button">Create invite</button>` : ""}
+            </div>
+            <div class="row" style="margin-bottom:12px">
+                <label class="grow list-search">Find invites<input id="invite-search" type="search" placeholder="Exact code or note text" value="${invitesState.q}" aria-controls="invite-results" /></label>
+                <label class="list-filter"
+                    >Show<select id="invite-state">
+                        ${options(
+                          [
+                            ["all", "All invites"],
+                            ["active", "Working"],
+                            ["inactive", "Revoked, expired or used up"],
+                          ],
+                          invitesState.state,
+                        )}
+                    </select></label
+                >
+            </div>
+            <div class="list-status muted" id="invite-status" role="status" aria-live="polite" hidden></div>
+            <div id="invite-results"><div class="spinner">Loading…</div></div>
+        `,
+  );
+  const results = $("#invite-results", view);
+  const requests = latestList(view, results, $("#invite-status", view));
+  const load = async () => {
+    const params = new URLSearchParams({
+      state: invitesState.state,
+      q: invitesState.q,
+      offset: invitesState.offset,
+      limit: invitesState.limit,
+    });
+    await requests.load(
+      `/admin/instance-invites?${params}`,
+      ({ invites, total, invite_only }) => {
+        $("#invites-intro", view).textContent = invite_only
+          ? "The instance is invite-only, so every new account needs one of these codes. Members make their own from User Settings, and staff invites don't count against anyone."
+          : "Registration is open, so these codes only record who brought each person in. Turn on invite-only in Settings to require them.";
+        mount(
+          results,
+          invites.length
+            ? html`<div class="table-wrap">
+                      <table>
+                          <thead>
+                              <tr>
+                                  <th>Code</th>
+                                  <th>Made by</th>
+                                  <th>Uses</th>
+                                  <th class="hide-sm">Expires</th>
+                                  <th>State</th>
+                              </tr>
+                          </thead>
+                          <tbody>
+                              ${invites.map(
+                                (invite) =>
+                                  html`<tr data-invite="${invite.code}">
+                                          <td>
+                                              <strong>${invite.code}</strong>
+                                              ${invite.note ? html`<div class="muted">${invite.note}</div>` : ""}
+                                          </td>
+                                          <td>${invite.staff ? html`<span class="badge accent">Staff</span> ` : ""}${inviteUserLink(invite.creator)}</td>
+                                          <td class="num">${inviteUses(invite)}</td>
+                                          <td class="hide-sm">${invite.expires_at ? fmtDate(invite.expires_at) : "Never"}</td>
+                                          <td>${INVITE_STATES[invite.state]}</td>
+                                      </tr>`,
+                              )}
+                          </tbody>
+                      </table>
+                  </div>
+                  ${pager(total, invitesState)}`
+            : invitesState.q || invitesState.state !== "all"
+              ? emptyCard("No invites match this search and filter.", "Show all invites")
+              : state.overview.access.manage_users
+                ? emptyCard("No invites yet. An invite is a code that lets someone make an account here.", "Create invite")
+                : emptyCard("No invites yet. Invites that members and staff make show up here.", null),
+        );
+        $("[data-empty-action]", results)?.addEventListener("click", () => {
+          if (!invitesState.q && invitesState.state === "all") {
+            openNewInstanceInvite(load);
+            return;
+          }
+          invitesState.q = "";
+          invitesState.state = "all";
+          invitesState.offset = 0;
+          $("#invite-search", view).value = "";
+          $("#invite-state", view).value = "all";
+          load();
+          $("#invite-search", view).focus();
+        });
+        bindUserLinks(results);
+        for (const row of $$("tr[data-invite]", results))
+          onRowOpen(row, () => openInstanceInvite(row.dataset.invite, load));
+        bindPager(results, total, invitesState, load);
+      },
+      load,
+    );
+  };
+  const search = debounce(load);
+  $("#invite-search", view).addEventListener("input", (event) => {
+    requests.cancel();
+    invitesState.q = event.target.value.trim();
+    invitesState.offset = 0;
+    search();
+  });
+  $("#invite-state", view).addEventListener("change", (event) => {
+    invitesState.state = event.target.value;
+    invitesState.offset = 0;
+    load();
+  });
+  $("#new-instance-invite", view)?.addEventListener("click", () => openNewInstanceInvite(load));
+  await load();
+}
+
+function openNewInstanceInvite(reload) {
+  const body = openDrawer(
+    "Create invite",
+    html`
+            <form id="instance-invite-form" class="stack">
+                <label>People who can join<span class="hint">0 means no limit.</span><input name="max_uses" type="number" inputmode="numeric" min="0" max="10000" step="1" value="1" required /></label>
+                <label
+                    >Expires after<select name="max_age_seconds">
+                        ${options(INVITE_DURATIONS, 604800)}
+                    </select></label
+                >
+                <label>Note<span class="hint">Only staff see it, for example who the invite is for.</span><input name="note" maxlength="200" /></label>
+                <div class="form-actions"><button class="btn primary" type="submit">Create invite</button></div>
+            </form>
+        `,
+  );
+  if (!body) return;
+  const form = $("#instance-invite-form", body);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const created = await act(
+      $("button[type=submit]", form),
+      () =>
+        api("/admin/instance-invites", {
+          method: "POST",
+          body: {
+            max_uses: Number(form.max_uses.value),
+            max_age_seconds: Number(form.max_age_seconds.value),
+            note: form.note.value.trim() || undefined,
+          },
+        }),
+      "Invite created",
+    );
+    if (!created) return;
+    closeDrawer({ discard: true });
+    reload?.();
+    openInstanceInvite(created.code, reload);
+  });
+}
+
+async function openInstanceInvite(code, reload) {
+  const body = openDrawer("Invite", html`<div class="spinner">Loading…</div>`);
+  if (!body) return;
+  let invite;
+  try {
+    invite = await api(`/admin/instance-invites/${encodeURIComponent(code)}`);
+  } catch (e) {
+    if (body.isConnected) mount(body, html`<p class="form-error">${e.message}</p>`);
+    return;
+  }
+  if (!body.isConnected || $("#drawer").hidden) return;
+  const joinedCount = invite.joined_users.length;
+  mount(
+    body,
+    html`
+            <div class="stack">
+                <div class="row" style="justify-content:space-between">
+                    <h2 style="margin:0">${invite.code}</h2>
+                    ${INVITE_STATES[invite.state]}
+                </div>
+                <div class="row" style="align-items:flex-end">
+                    <label class="grow">Invite link<input id="invite-link" readonly value="${inviteLink(invite.code)}" /></label>
+                    <button class="btn" id="invite-copy" type="button">Copy link</button>
+                </div>
+                <div class="list">
+                    <div class="list-item"><span class="grow muted">Made by</span><span>${invite.staff ? "Staff, " : ""}${inviteUserLink(invite.creator)}</span></div>
+                    <div class="list-item"><span class="grow muted">Created</span><span>${fmtDate(invite.created_at)}</span></div>
+                    <div class="list-item"><span class="grow muted">Expires</span><span>${invite.expires_at ? fmtDate(invite.expires_at) : "Never"}</span></div>
+                    <div class="list-item"><span class="grow muted">Uses</span><span>${inviteUses(invite)}</span></div>
+                    <div class="list-item"><span class="grow muted">Accounts below it in the invite tree</span><span>${fmtNumber(invite.branch_size)}</span></div>
+                    ${invite.note ? html`<div class="list-item"><span class="grow muted">Note</span><span>${invite.note}</span></div>` : ""}
+                </div>
+                <h3>Joined with this invite</h3>
+                ${
+                  joinedCount
+                    ? html`<div class="list">
+                              ${invite.joined_users.map(
+                                (row) =>
+                                  html`<div class="list-item">
+                                          <span class="grow">${inviteUserLink(row.user)}</span><span class="muted">${fmtDay(row.joined_at)}</span>
+                                      </div>`,
+                              )}
+                          </div>`
+                    : html`<p class="muted" style="margin:0">Nobody has joined with it yet.</p>`
+                }
+                ${
+                  state.overview.access.manage_users
+                    ? html`<form id="invite-revoke" class="card stack">
+                    <h3>${invite.state === "revoked" ? "Disable accounts" : "Revoke invite"}</h3>
+                    <p class="muted" style="margin:0">Revoking stops the code from working. Accounts with staff rights are never disabled.</p>
+                    <label
+                        >Also disable<select name="disable">
+                            ${options(
+                              [
+                                ["none", "Nobody, only revoke the code"],
+                                ["joined", `The ${fmtNumber(joinedCount)} ${joinedCount === 1 ? "account" : "accounts"} that joined with it`],
+                                ["branch", `Everyone below it in the invite tree (${fmtNumber(invite.branch_size)})`],
+                              ],
+                              "none",
+                            )}
+                        </select></label
+                    >
+                    <div class="form-actions"><button class="btn danger" type="submit">${invite.state === "revoked" ? "Disable accounts" : "Revoke invite"}</button></div>
+                </form>`
+                    : ""
+                }
+            </div>
+        `,
+  );
+  bindUserLinks(body);
+  $("#invite-copy", body).addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(inviteLink(invite.code));
+      toast("Invite link copied");
+    } catch {
+      $("#invite-link", body).select();
+      toast("Couldn't copy the link. It's selected, so press Ctrl+C or Cmd+C.", "error");
+    }
+  });
+  const form = $("#invite-revoke", body);
+  form?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const disable = form.disable.value;
+    const count = disable === "branch" ? invite.branch_size : disable === "joined" ? joinedCount : 0;
+    if (count && !await confirmDialog({ title: `Revoke ${invite.code}?`, message: `${plural(count, "account")} ${count === 1 ? "is" : "are"} disabled and signed out right away.`, confirm: `Revoke and disable ${plural(count, "account")}` })) return;
+    const result = await act($("button[type=submit]", form), () =>
+      api(`/admin/instance-invites/${encodeURIComponent(invite.code)}/revoke`, { method: "POST", body: { disable } }),
+    );
+    if (!result) return;
+    toast(
+      result.disabled || result.skipped
+        ? `Invite revoked and ${fmtNumber(result.disabled)} ${result.disabled === 1 ? "account" : "accounts"} disabled${result.skipped ? `. Skipped ${fmtNumber(result.skipped)} staff` : ""}`
+        : "Invite revoked",
+    );
+    delete form.dataset.dirty;
+    closeDrawer({ discard: true });
+    reload?.();
+    openInstanceInvite(invite.code, reload);
+  });
+}
+
+const inviteTreeList = (nodes) =>
+  html`<ul class="invite-tree">
+        ${nodes.map(
+          (node) =>
+            html`<li>
+                    ${inviteUserLink(node.user)} <span class="muted">joined ${fmtDay(node.joined_at)}${node.invite_code ? ` with ${node.invite_code}` : ""}</span>
+                    ${node.children.length ? inviteTreeList(node.children) : ""}
+                </li>`,
+        )}
+    </ul>`;
+
+async function renderUserInvites(u) {
+  const card = $("#invites-card");
+  if (!card) return;
+  let data;
+  try {
+    data = await api(`/admin/users/${u.id}/invites`);
+  } catch (e) {
+    return mount(card, html`<h3>Invites</h3><p class="form-error">${e.message}</p>`);
+  }
+  if (!card.isConnected) return;
+  const { quota } = data;
+  const accounts = (n) => `${fmtNumber(n)} ${n === 1 ? "account" : "accounts"}`;
+  mount(
+    card,
+    html`
+            <h3>Invites</h3>
+            <div class="list">
+                <div class="list-item">
+                    <span class="grow muted">Invited by</span>
+                    <span
+                        >${
+                          data.invited_by
+                            ? html`${data.invited_by.inviter ? inviteUserLink(data.invited_by.inviter) : "a deleted account"}${data.invited_by.invite_code ? html` <span class="muted">with ${data.invited_by.invite_code}</span>` : ""}`
+                            : "Nobody, they joined without an invite"
+                        }</span
+                    >
+                </div>
+                ${data.chain.length > 1 ? html`<div class="list-item"><span class="grow muted">Invite chain, closest first</span><span>${data.chain.map((link) => userName(link)).join(", ")}</span></div>` : ""}
+                <div class="list-item">
+                    <span class="grow muted">Invites left</span>
+                    <span class="num">${fmtNumber(quota.available)} of ${fmtNumber(quota.total)}</span>
+                </div>
+                ${quota.eligible ? "" : html`<div class="list-item"><span class="grow muted">Can make invites from</span><span>${fmtDate(quota.eligible_at)}</span></div>`}
+            </div>
+            ${
+              state.overview.access.manage_users
+                ? html`<form id="invite-bonus" class="row" style="align-items:flex-end">
+                <label class="grow"
+                    >Extra invites<span class="hint">Added to the instance default. A negative number takes some away.</span
+                    ><input name="bonus_invites" type="number" inputmode="numeric" min="-1000" max="10000" step="1" value="${quota.bonus}" required
+                /></label>
+                <button class="btn" type="submit">Save extra invites</button>
+            </form>`
+                : ""
+            }
+            <h3>Brought in ${accounts(data.branch_size)}</h3>
+            ${
+              data.tree.length
+                ? html`${inviteTreeList(data.tree)}${data.tree_shown < data.branch_size ? html`<p class="muted">Showing the first ${fmtNumber(data.tree_shown)}.</p>` : ""}`
+                : html`<p class="muted" style="margin:0">Nobody has joined through this account.</p>`
+            }
+            ${
+              data.branch_size && state.overview.access.moderate
+                ? html`<form id="invite-branch" class="stack">
+                          <label class="toggle"><input type="checkbox" name="include_user" /><span>Also disable this account</span></label>
+                          <div class="form-actions"><button class="btn danger" type="submit">Disable everyone they brought in</button></div>
+                      </form>`
+                : ""
+            }
+            ${
+              data.invites.length
+                ? html`<details>
+                          <summary>Invite links they made (${fmtNumber(data.invites.length)})</summary>
+                          <div class="list">
+                              ${data.invites.map(
+                                (invite) =>
+                                  html`<div class="list-item">
+                                          <span class="grow"><button class="btn small ghost" type="button" data-invite-code="${invite.code}">${invite.code}</button> ${INVITE_STATES[invite.state]}</span>
+                                          <span class="muted num">${inviteUses(invite)}</span>
+                                      </div>`,
+                              )}
+                          </div>
+                      </details>`
+                : ""
+            }
+        `,
+  );
+  bindUserLinks(card);
+  for (const button of $$("[data-invite-code]", card))
+    button.addEventListener("click", () => openInstanceInvite(button.dataset.inviteCode));
+  const bonus = $("#invite-bonus", card);
+  bonus?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const saved = await act(
+      $("button", bonus),
+      () => api(`/admin/users/${u.id}/invites`, { method: "PATCH", body: { bonus_invites: Number(bonus.bonus_invites.value) } }),
+      "Extra invites saved",
+    );
+    if (saved) renderUserInvites(u);
+  });
+  const branch = $("#invite-branch", card);
+  branch?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const includeUser = branch.include_user.checked;
+    if (!await confirmDialog({ title: `Disable ${accounts(data.branch_size)}${includeUser ? ` and ${userName(u)}` : ""}?`, message: "Their invites are revoked and they're signed out right away.", confirm: "Disable accounts" })) return;
+    const result = await act($("button[type=submit]", branch), () =>
+      api(`/admin/users/${u.id}/invites/disable-branch`, { method: "POST", body: { include_user: includeUser } }),
+    );
+    if (!result) return;
+    toast(`${accounts(result.disabled)} disabled${result.skipped ? `. Skipped ${fmtNumber(result.skipped)} staff or your own account` : ""}`);
+    delete branch.dataset.dirty;
+    renderUserInvites(u);
+  });
+}
+
 async function renderUserSessions(u) {
   const card = $("#sessions-card");
   if (!card) return;
@@ -2289,7 +3997,7 @@ async function renderUserSessions(u) {
             <div class="row" style="justify-content:space-between">
                 <h3>Sessions (${sessions.length})</h3>
                 ${
-                  sessions.length
+                  sessions.length && state.overview.access.support
                     ? html`
                         <button class="btn small" id="sessions-end-all" type="button">Sign out everywhere</button>
                       `
@@ -2314,7 +4022,7 @@ async function renderUserSessions(u) {
                                               · signed in ${fmtDay(s.created_at)}
                                           </div>
                                       </div>
-                                      <button class="btn small ghost" type="button" data-end>Sign out</button>
+                                      ${state.overview.access.support ? html`<button class="btn small ghost" type="button" data-end>Sign out</button>` : ""}
                                   </div>`,
                           )}
                       </div>`
@@ -2337,14 +4045,15 @@ async function renderUserSessions(u) {
     if (done !== undefined) renderUserSessions(u);
   };
   for (const row of $$("[data-session]", card))
-    $("[data-end]", row).addEventListener("click", (e) =>
+    $("[data-end]", row)?.addEventListener("click", (e) =>
       end(e.currentTarget, [row.dataset.session]),
     );
-  $("#sessions-end-all", card)?.addEventListener("click", (e) => {
+  $("#sessions-end-all", card)?.addEventListener("click", async (e) => {
+    const button = e.currentTarget;
     if (
-      confirm(`Sign ${userName(u)} out of every session? They'll have to sign in again everywhere.`)
+      await confirmDialog({ title: `Sign ${userName(u)} out everywhere?`, message: "Every session ends and they have to sign in again on each device.", confirm: "Sign out everywhere" })
     )
-      end(e.currentTarget);
+      end(button);
   });
 }
 
@@ -2361,6 +4070,7 @@ const REPORT_TYPES = {
   stage_channel: "Stage",
   application: "App",
   widget: "Profile widget",
+  federated_automod: "Automod on another instance",
 };
 const REPORT_STATUSES = [
   ["open", "Open", "warn"],
@@ -2419,6 +4129,7 @@ async function renderReports(view) {
       status: reportsState.status,
       limit: reportsState.limit,
       offset: reportsState.offset,
+      ...(reportsState.user_id ? { user_id: reportsState.user_id } : {}),
     });
     const { reports, total, counts } = await api(`/admin/reports?${params}`);
     const tabs = $("#report-tabs");
@@ -2431,8 +4142,17 @@ async function renderReports(view) {
           html`<button class="btn small ${reportsState.status === key ? "primary" : ""}" type="button" data-status="${key}">
                         ${label}${key !== "all" ? html` <span class="muted" style="${reportsState.status === key ? "color:inherit" : ""}">${fmtNumber(counts[key])}</span>` : ""}
                     </button>`,
+      ).concat(
+        reportsState.user_id
+          ? [html`<button class="btn small ghost" type="button" data-clear-user>Only reports against <code>${reportsState.user_id}</code>, show everyone</button>`]
+          : [],
       ),
     );
+    $("[data-clear-user]", tabs)?.addEventListener("click", () => {
+      reportsState.user_id = undefined;
+      reportsState.offset = 0;
+      load();
+    });
     mount(
       results,
       reports.length
@@ -2456,7 +4176,10 @@ async function renderReports(view) {
                                                   <strong>${REPORT_TYPES[r.type] ?? r.type}</strong>
                                                   <div class="muted">${r.reason || "No reason picked"}</div>
                                               </td>
-                                              <td>${reportTarget(r)}</td>
+                                              <td>
+                                                  ${reportTarget(r)}
+                                                  ${r.related?.open > 1 ? html`<span class="badge warn" title="${fmtNumber(r.related.open)} open reports from ${fmtNumber(r.related.reporters)} people">${fmtNumber(r.related.open)} reports</span>` : ""}
+                                              </td>
                                               <td class="hide-sm">
                                                   ${r.reporter ? html`<div class="ident">${avatar(r.reporter)}<span>${userName(r.reporter)}</span></div>` : "—"}
                                               </td>
@@ -2470,8 +4193,23 @@ async function renderReports(view) {
                       </div>
                       ${pager(total, reportsState)}
                   `
-        : html`<div class="card empty">${reportsState.status === "open" ? "No open reports. Reports people send from the client show up here." : "No reports here."}</div>`,
+        : reportsState.user_id
+          ? emptyCard("No reports against this person have this status.", "Show reports against everyone")
+          : reportsState.status === "all"
+            ? emptyCard("Nobody has reported anything yet. Reports people send from the client's Report menus show up here.", "Open the client")
+            : reportsState.status === "open"
+              ? emptyCard("No open reports. Reports people send from the client's Report menus show up here.", "Show all reports")
+              : emptyCard(`No reports are ${reportStatus(reportsState.status)[1].toLowerCase()}.`, "Show open reports"),
     );
+    $("[data-empty-action]", results)?.addEventListener("click", () => {
+      reportsState.offset = 0;
+      if (reportsState.user_id) reportsState.user_id = undefined;
+      else if (reportsState.status === "all") {
+        location.href = "/app";
+        return;
+      } else reportsState.status = reportsState.status === "open" ? "all" : "open";
+      load();
+    });
     for (const btn of $$("[data-status]", tabs))
       btn.addEventListener("click", () => {
         reportsState.status = btn.dataset.status;
@@ -2479,7 +4217,7 @@ async function renderReports(view) {
         load();
       });
     for (const row of $$("tbody tr", results))
-      row.addEventListener("click", () =>
+      onRowOpen(row, () =>
         openReport(
           reports.find((r) => r.id === row.dataset.id),
           load,
@@ -2529,6 +4267,8 @@ function openReport(r, reload) {
                 ? html`<div class="card stack" style="gap:8px">
                           <div class="row" style="justify-content:space-between">
                               <h3 style="margin:0">${r.type === "widget" ? `Reported widget${snap.name ? `: ${snap.name}` : ""}` : "Reported message"}</h3>
+                              <span class="row" style="gap:6px">
+                              ${snap.encrypted ? (snap.encrypted.verified ? html`<span class="badge ok">Verified encrypted text</span>` : html`<span class="badge warn">Encrypted, not verified</span>`) : ""}
                               ${
                                 r.type === "widget"
                                   ? ""
@@ -2540,6 +4280,7 @@ function openReport(r, reload) {
                                         <span class="badge danger">Deleted</span>
                                       `
                               }
+                              </span>
                           </div>
                           ${
                             snap.author
@@ -2569,9 +4310,54 @@ function openReport(r, reload) {
                                     </div>`
                               : ""
                           }
+                          ${
+                            snap.encrypted?.files?.length
+                              ? html`<span class="muted">Encrypted ${snap.encrypted.files.length === 1 ? "file" : "files"} not shown: ${snap.encrypted.files.join(", ")}</span>`
+                              : ""
+                          }
                           ${snap.embeds ? html`<span class="muted">${fmtNumber(snap.embeds)} ${snap.embeds === 1 ? "embed" : "embeds"} not shown</span>` : ""}
-                          <span class="muted">This is how the message looked when it was reported.</span>
+                          ${
+                            snap.encrypted
+                              ? snap.encrypted.verified
+                                ? html`<span class="muted">This message was end-to-end encrypted. The reporter's client shared its key, and the server checked the sender's signature, so this is the text the sender sent.</span>`
+                                : html`<span class="muted">This message is end-to-end encrypted and its text couldn't be checked. ${snap.encrypted.reason ?? ""}</span>`
+                              : html`<span class="muted">This is how the message looked when it was reported.</span>`
+                          }
                       </div>`
+                : ""
+            }
+
+            ${
+              r.related?.open > 1
+                ? html`<div class="card"><strong>${fmtNumber(r.related.open)} open reports</strong> <span class="muted">from ${fmtNumber(r.related.reporters)} ${r.related.reporters === 1 ? "person" : "different people"} about this ${r.related.scope === "message" ? "message" : "user"}.</span></div>`
+                : ""
+            }
+
+            ${
+              snap.context?.length
+                ? html`<details class="card report-context" open>
+                          <summary><h3 style="display:inline">Conversation around it</h3> <span class="muted">${fmtNumber(snap.context.length)} messages, saved when it was reported</span></summary>
+                          <div class="report-context-list">
+                              ${[...snap.context.filter((m) => !m.after), { reported: true }, ...snap.context.filter((m) => m.after)].map((m) =>
+                                m.reported
+                                  ? html`<div class="report-context-item reported">
+                                            <strong>${snap.author ? userName(snap.author) : "Reported message"}</strong>
+                                            <span class="muted">Reported message</span>
+                                            <p>${snap.content || html`<span class="muted">No text</span>`}</p>
+                                        </div>`
+                                  : html`<div class="report-context-item ${m.author?.id === r.reported_user?.id ? "same-author" : ""}">
+                                            <strong>${m.author ? userName(m.author) : "Unknown"}</strong>
+                                            <span class="muted">${fmtDate(m.sent_at)}</span>
+                                            ${m.encrypted && !m.encrypted.verified ? html`<span class="badge">Encrypted, not shared</span>` : ""}
+                                            <p>${
+                                              m.content ||
+                                              html`<span class="muted">${m.encrypted && !m.encrypted.verified ? "The reporter couldn't read this one" : m.type && m.type !== 0 && m.type !== 19 ? "System message" : "No text"}</span>`
+                                            }</p>
+                                            ${m.files || m.embeds ? html`<span class="muted">${[m.files ? `${fmtNumber(m.files)} ${m.files === 1 ? "file" : "files"}` : "", m.embeds ? `${fmtNumber(m.embeds)} ${m.embeds === 1 ? "embed" : "embeds"}` : ""].filter(Boolean).join(", ")}</span>` : ""}
+                                        </div>`,
+                              )}
+                          </div>
+                      </details>`
                 : ""
             }
 
@@ -2602,7 +4388,30 @@ function openReport(r, reload) {
                               </div>`
                         : ""
                     }
-                    ${r.channel ? html`<div class="list-item"><span class="grow muted">Channel</span><span>${r.channel.name ? `#${r.channel.name}` : html`<code>${r.channel.id}</code>`}</span></div>` : ""}
+                    ${
+                      r.channel
+                        ? html`<div class="list-item"><span class="grow muted">Channel</span><span>${(() => {
+                            const people = (r.channel.recipients ?? []).map(userName);
+                            const listed = people.length > 4 ? `${people.slice(0, 4).join(", ")} and ${people.length - 4} more` : people.join(", ").replace(/, ([^,]*)$/, " and $1");
+                            if (r.channel.type === 1) return people.length ? `DM between ${listed}` : "DM";
+                            if (r.channel.type === 3) return r.channel.name || (people.length ? `Group DM with ${listed}` : "Group DM");
+                            return r.channel.name ? `#${r.channel.name}` : html`<code>${r.channel.id}</code>`;
+                          })()}</span></div>`
+                        : ""
+                    }
+                    ${
+                      r.reported_user_history
+                        ? html`<div class="list-item">
+                                  <span class="grow muted">Their history</span>
+                                  <span style="text-align:right">
+                                      ${r.reported_user_history.created_at ? html`Joined ${fmtDate(r.reported_user_history.created_at)}<br />` : ""}
+                                      ${fmtNumber(r.reported_user_history.violations.active)} active of ${fmtNumber(r.reported_user_history.violations.total)} ${r.reported_user_history.violations.total === 1 ? "violation" : "violations"}<br />
+                                      Reported ${fmtNumber(r.reported_user_history.reports.open + r.reported_user_history.reports.resolved + r.reported_user_history.reports.dismissed)} times, ${fmtNumber(r.reported_user_history.reports.resolved)} upheld
+                                  </span>
+                                  ${access.reports ? html`<button class="btn small ghost" type="button" data-filter-user="${r.reported_user.id}">All reports</button>` : ""}
+                              </div>`
+                        : ""
+                    }
                     ${r.application_id ? html`<div class="list-item"><span class="grow muted">App</span><code>${r.application_id}</code></div>` : ""}
                     ${r.guild_scheduled_event_id ? html`<div class="list-item"><span class="grow muted">Event</span><code>${r.guild_scheduled_event_id}</code></div>` : ""}
                     <div class="list-item">
@@ -2610,6 +4419,15 @@ function openReport(r, reload) {
                         ${r.reporter ? html`<span class="ident">${avatar(r.reporter)}<span>${userName(r.reporter)}</span></span>` : "—"}
                         ${r.reporter && access.users ? html`<button class="btn small ghost" type="button" data-open-user="${r.reporter.id}">Open</button>` : ""}
                     </div>
+                    ${
+                      r.reporter_record
+                        ? html`<div class="list-item">
+                                  <span class="grow muted">Their past reports</span>
+                                  <span>${fmtNumber(r.reporter_record.resolved)} upheld, ${fmtNumber(r.reporter_record.dismissed)} dismissed, ${fmtNumber(r.reporter_record.open)} open</span>
+                                  ${r.reporter_record.dismissed >= 5 && r.reporter_record.dismissed > r.reporter_record.resolved * 3 ? html`<span class="badge warn">Mostly dismissed</span>` : ""}
+                              </div>`
+                        : ""
+                    }
                     ${answers.map(
                       ([key, value]) =>
                         html`<div class="list-item">
@@ -2635,7 +4453,7 @@ function openReport(r, reload) {
                 : ""
             }
             ${
-              r.status === "open" && r.reported_user && access.users
+              r.status === "open" && r.reported_user && access.moderate
                 ? html`<form id="report-violation" class="card stack">
                           <h3>Issue a violation</h3>
                           <label
@@ -2671,7 +4489,9 @@ function openReport(r, reload) {
                 : ""
             }
 
-            <form id="report-form" class="card stack">
+            ${
+              access.moderate
+                ? html`<form id="report-form" class="card stack">
                 <h3>${r.status === "open" ? "Close this report" : "Change the outcome"}</h3>
                 <label>Note<span class="hint">For staff only. The reporter isn't told.</span><textarea name="note" maxlength="2000">${r.resolution_note ?? ""}</textarea></label>
                 ${
@@ -2680,6 +4500,17 @@ function openReport(r, reload) {
                         <label class="toggle"
                           ><input type="checkbox" name="delete_message" /><span
                             >Delete the reported message<span class="hint">Removes it for everyone.</span></span
+                          ></label
+                        >
+                      `
+                    : ""
+                }
+                ${
+                  r.related?.open > 1
+                    ? html`
+                        <label class="toggle"
+                          ><input type="checkbox" name="include_related" checked /><span
+                            >Apply to all ${fmtNumber(r.related.open)} open reports<span class="hint">Every open report on this ${r.related.scope === "message" ? "message" : "user"} gets the same outcome and note.</span></span
                           ></label
                         >
                       `
@@ -2708,7 +4539,9 @@ function openReport(r, reload) {
                         : ""
                     }
                 </div>
-            </form>
+            </form>`
+                : ""
+            }
         `,
   );
   if (!body) return;
@@ -2717,6 +4550,17 @@ function openReport(r, reload) {
     btn.addEventListener("click", () => openUser(btn.dataset.openUser, reload));
   for (const btn of $$("[data-open-guild]", body))
     btn.addEventListener("click", () => openGuild(btn.dataset.openGuild, reload));
+  const reportedInContext = $(".report-context-item.reported", body);
+  if (reportedInContext) reportedInContext.parentElement.scrollTop = reportedInContext.offsetTop - reportedInContext.parentElement.offsetTop - 120;
+  for (const btn of $$("[data-filter-user]", body))
+    btn.addEventListener("click", () => {
+      reportsState.status = "all";
+      reportsState.user_id = btn.dataset.filterUser;
+      reportsState.offset = 0;
+      closeDrawer();
+      location.hash = "#/reports";
+      reload?.();
+    });
 
   $("#report-violation", body)?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2741,12 +4585,12 @@ function openReport(r, reload) {
     }
   });
 
-  $("#report-form", body).addEventListener("submit", async (e) => {
+  $("#report-form", body)?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const form = e.currentTarget;
     const status = e.submitter?.value ?? "resolved";
     const deleting = !!form.delete_message?.checked;
-    if (deleting && !confirm("Delete the reported message for everyone?")) return;
+    if (deleting && !await confirmDialog({ title: "Delete the reported message?", message: "It's deleted for everyone and can't be restored.", confirm: "Delete message" })) return;
     const next = await act(
       e.submitter,
       () =>
@@ -2756,6 +4600,7 @@ function openReport(r, reload) {
             status,
             resolution_note: form.note.value,
             ...(deleting ? { delete_message: true } : {}),
+            ...(form.include_related?.checked ? { include_related: true } : {}),
           },
         }),
       { open: "Report reopened", dismissed: "Report dismissed", resolved: "Report resolved" }[
@@ -2860,9 +4705,7 @@ async function renderAnnouncements(view) {
                                           <p style="margin:0;white-space:pre-wrap">${a.body}</p>
                                       </div>`,
                           )
-                        : html`
-                            <div class="card empty">Nothing sent yet.</div>
-                          `
+                        : emptyCard("No announcements yet. Write one above and it reaches everyone you pick as an encrypted message.", "Write announcement")
                     }
                 </div>
             </div>
@@ -2870,6 +4713,7 @@ async function renderAnnouncements(view) {
   );
 
   const currentForm = $("#announce-form", view);
+  $("[data-empty-action]", view)?.addEventListener("click", () => $("[name=body]", currentForm).focus());
   const selectedInput = $("#announce-selected", view);
   currentForm.audience.addEventListener("change", () => {
     selectedInput.hidden = currentForm.audience.value !== "selected";
@@ -2895,7 +4739,7 @@ async function renderAnnouncements(view) {
     const audience = form.audience.value;
     if (
       audience === "everyone" &&
-      !confirm("Send this announcement to every user on the instance?")
+      !await confirmDialog({ title: "Send this announcement to everyone?", message: "Every account on this instance receives it.", confirm: "Send to everyone", danger: false })
     )
       return;
     const payload = { body: form.body.value, audience };
@@ -2951,9 +4795,7 @@ async function renderAnnouncements(view) {
     button.addEventListener("click", async (e) => {
       const id = e.currentTarget.closest("[data-id]").dataset.id;
       if (
-        !confirm(
-          "Delete this announcement? Its message, and any attachments, are removed from every user's DMs.",
-        )
+        !await confirmDialog({ title: "Delete this announcement?", message: "Its message and any attachments are removed from every user's DMs.", confirm: "Delete announcement" })
       )
         return;
       const done = await act(
@@ -3037,16 +4879,15 @@ async function renderBadges(view) {
                               </tbody>
                           </table>
                       </div>`
-                : html`
-                    <div class="card empty">No badges yet. Create one with your own icon or a preset.</div>
-                  `
+                : emptyCard("No badges yet. Create one with your own icon or a preset, then give it out from a user's page.", "Create badge")
             }
         `,
   );
   const refresh = () => renderBadges(view);
   $("#new-badge").addEventListener("click", () => openBadge(null, refresh));
+  $("[data-empty-action]", view)?.addEventListener("click", () => openBadge(null, refresh));
   for (const row of $$("tbody tr", view))
-    row.addEventListener("click", () =>
+    onRowOpen(row, () =>
       openBadge(
         badges.find((b) => b.id === row.dataset.id),
         refresh,
@@ -3070,7 +4911,7 @@ function openBadge(badge, refresh) {
                 </div>
                 <label>Tooltip text<input name="description" required maxlength="120" value="${badge?.description ?? ""}" placeholder="Early Tester" /></label>
                 <label
-                    >Link<span class="hint">Optional. Opens when the badge is clicked.</span><input name="link" type="url" value="${badge?.link ?? ""}" placeholder="https://…"
+                    >Link<span class="hint">Optional. Opens when the badge is clicked.</span><input name="link" type="url" maxlength="2048" value="${badge?.link ?? ""}" placeholder="https://…"
                 /></label>
                 <div class="stack">
                     <h3>Icon</h3>
@@ -3165,7 +5006,7 @@ function openBadge(badge, refresh) {
     const who = badge.holders
       ? ` It's taken off the ${badge.holders} ${badge.holders === 1 ? "user" : "users"} who have it.`
       : "";
-    if (!confirm(`Delete the "${badge.description}" badge?${who}`)) return;
+    if (!await confirmDialog({ title: `Delete the "${badge.description}" badge?`, message: who.trim(), confirm: "Delete badge" })) return;
     const done = await act(
       e.currentTarget,
       () => api(`/admin/badges/${badge.id}`, { method: "DELETE" }),
@@ -3295,9 +5136,7 @@ async function renderExperiments(view) {
                           </tbody>
                       </table>
                   </div>`
-                : html`
-                    <div class="card empty">Nothing granted yet. Experiments in the built-in defaults still apply.</div>
-                  `
+                : emptyCard("Nothing granted yet. Experiments in the built-in defaults still apply.", "Grant experiments")
             }
         `,
   );
@@ -3319,6 +5158,7 @@ async function renderExperiments(view) {
       if (done) refresh();
     });
   $("#new-grant").addEventListener("click", () => openGrant(catalog, refresh));
+  $("[data-empty-action]", view)?.addEventListener("click", () => openGrant(catalog, refresh));
   $("#new-rollout").addEventListener("click", () =>
     openRollout(catalog, refresh, undefined, undefined, data.users_total),
   );
@@ -3758,18 +5598,15 @@ async function renderGames(view) {
                               </tbody>
                           </table>
                       </div>`
-                : html`
-                    <div class="card empty">
-                      No custom games yet. Add one so people can put it on their profile or server.
-                    </div>
-                  `
+                : emptyCard("No custom games yet. Add one so people can put it on their profile or server.", "Add game")
             }
         `,
   );
   const refresh = () => renderGames(view);
   $("#new-game").addEventListener("click", () => openGame(null, refresh));
+  $("[data-empty-action]", view)?.addEventListener("click", () => openGame(null, refresh));
   for (const row of $$("tbody tr", view))
-    row.addEventListener("click", () =>
+    onRowOpen(row, () =>
       openGame(
         games.find((g) => g.id === row.dataset.id),
         refresh,
@@ -3793,7 +5630,7 @@ function openGame(game, refresh) {
                 </div>
                 <label>Name<input name="name" required maxlength="100" value="${game?.name ?? ""}" placeholder="My Game" /></label>
                 <label
-                    >Also found by<span class="hint">Optional. Other names people might search for, separated by commas.</span
+                    >Also found by<span class="hint">Optional. Other names people might search for, separated by commas. Up to 20, each up to 100 characters.</span
                     ><input name="aliases" value="${(game?.aliases ?? []).join(", ")}" placeholder="MG, My Game Remastered"
                 /></label>
                 <div class="form-grid">
@@ -3906,7 +5743,7 @@ function openGame(game, refresh) {
   });
 
   $("#game-delete", body)?.addEventListener("click", async (e) => {
-    if (!confirm(`Delete "${game.name}"? Profiles and servers that list it stop showing it.`))
+    if (!await confirmDialog({ title: `Delete "${game.name}"?`, message: "Profiles and servers that list it stop showing it.", confirm: "Delete game" }))
       return;
     const done = await act(
       e.currentTarget,
@@ -4002,11 +5839,7 @@ async function renderStore(view) {
                                   </tbody>
                               </table>
                           </div>`
-                    : html`
-                        <div class="card empty">
-                          No packs yet. Add one, then fill it with decorations, nameplates, effects and frames.
-                        </div>
-                      `
+                    : emptyCard("No packs yet. Add one, then fill it with decorations, nameplates, effects and frames.", "Add pack")
                 }
                 <h2>Packs from Discord</h2>
                 <p class="muted" style="margin:0">Turn a pack off to take it out of the shop. People who already have its items keep them.</p>
@@ -4029,8 +5862,9 @@ async function renderStore(view) {
   );
   const refresh = () => renderStore(view);
   $("#new-pack").addEventListener("click", () => openPack(null, refresh));
+  $("[data-empty-action]", view)?.addEventListener("click", () => openPack(null, refresh));
   for (const row of $$("tr[data-pack]", view))
-    row.addEventListener("click", () => openPack(row.dataset.pack, refresh));
+    onRowOpen(row, () => openPack(row.dataset.pack, refresh));
   for (const button of $$("[data-edit-builtin]", view))
     button.addEventListener("click", () => openBuiltinPack(button.dataset.editBuiltin, refresh));
   for (const box of $$("[data-builtin]", view))
@@ -4146,7 +5980,7 @@ function openBuiltinPack(skuId, refresh) {
     }
   });
   $("[data-reset-builtin]", form).addEventListener("click", async (event) => {
-    if (!confirm(`Restore the original details and artwork for "${pack.name}"?`)) return;
+    if (!await confirmDialog({ title: `Restore "${pack.name}"?`, message: "Its original details and artwork come back, and your local changes to them are removed.", confirm: "Restore original" })) return;
     const saved = await act(
       event.currentTarget,
       () => api(`/admin/store/builtin/${skuId}`, { method: "PATCH", body: { reset: true } }),
@@ -4173,7 +6007,7 @@ async function openPack(packId, refresh) {
                 </label>
                 <label
                     >Order<span class="hint">Lower numbers come first in the shop. The first pack is the big one at the top.</span
-                    ><input name="position" type="number" step="1" value="${pack?.position ?? 0}"
+                    ><input name="position" type="number" step="1" min="-2147483648" max="2147483647" value="${pack?.position ?? 0}"
                 /></label>
                 ${artField("banner", "Banner", "A wide image across the top of the pack, around 1280×300.", pack?.banner)}
                 ${artField("logo", "Logo", "Optional. Shown on the banner.", pack?.logo)}
@@ -4260,9 +6094,7 @@ async function openPack(packId, refresh) {
   });
   $("#pack-delete", body)?.addEventListener("click", async (e) => {
     if (
-      !confirm(
-        `Delete "${pack.name}" and its ${pack.items.length} ${pack.items.length === 1 ? "item" : "items"}? People who have them stop seeing them.`,
-      )
+      !await confirmDialog({ title: `Delete "${pack.name}"?`, message: `Its ${plural(pack.items.length, "item")} ${pack.items.length === 1 ? "is" : "are"} deleted too, and people who have them stop seeing them.`, confirm: "Delete pack" })
     )
       return;
     const done = await act(
@@ -4277,7 +6109,7 @@ async function openPack(packId, refresh) {
   });
   $("#item-new", body)?.addEventListener("click", () => openStoreItem(pack, null, refresh));
   for (const row of $$("[data-item]", body))
-    row.addEventListener("click", () =>
+    onRowOpen(row, () =>
       openStoreItem(
         pack,
         pack.items.find((i) => i.id === row.dataset.item),
@@ -4487,7 +6319,7 @@ function openStoreItem(pack, item, refresh) {
   });
   $("#store-item-back", body).addEventListener("click", () => openPack(pack.id, refresh));
   $("#store-item-delete", body)?.addEventListener("click", async (e) => {
-    if (!confirm(`Delete "${item.name}"? People who have it stop seeing it.`)) return;
+    if (!await confirmDialog({ title: `Delete "${item.name}"?`, message: "People who have it stop seeing it.", confirm: "Delete item" })) return;
     const done = await act(
       e.currentTarget,
       () => api(`/admin/store/items/${item.id}`, { method: "DELETE" }),
@@ -4616,11 +6448,7 @@ async function renderStickerPacks(view) {
                                   </tbody>
                               </table>
                           </div>`
-                    : html`
-                        <div class="card empty">
-                          No sticker packs yet. Add one, then upload stickers into it.
-                        </div>
-                      `
+                    : emptyCard("No sticker packs yet. Add one, then upload stickers into it.", "Add pack")
                 }
             </div>
         `,
@@ -4628,8 +6456,9 @@ async function renderStickerPacks(view) {
   watchStickerThumbs(view);
   const refresh = () => renderStickerPacks(view);
   $("#new-sticker-pack").addEventListener("click", () => openStickerPack(null, refresh));
+  $("[data-empty-action]", view)?.addEventListener("click", () => openStickerPack(null, refresh));
   for (const row of $$("tr[data-sticker-pack]", view))
-    row.addEventListener("click", (event) => {
+    onRowOpen(row, (event) => {
       if (!event.target.closest("[data-select]")) openStickerPack(row.dataset.stickerPack, refresh);
     });
 
@@ -4658,7 +6487,7 @@ async function renderStickerPacks(view) {
           data.import_enabled && ids.length === data.packs.length
             ? " No pack would be left, so Discord’s packs are imported again while “Import standard sticker packs from Discord” is on in Site settings."
             : "";
-        if (!confirm(`Delete ${packs} and their stickers? Messages that used them lose the sticker.${reimport}`)) return;
+        if (!await confirmDialog({ title: `Delete ${packs}?`, message: `Their stickers are deleted too, and messages that used them lose the sticker.${reimport}`, confirm: `Delete ${packs}` })) return;
       }
       let done = 0;
       for (const id of ids) {
@@ -4786,9 +6615,7 @@ function openStickerPack(packId, refresh) {
         ? " This is the last pack, so Discord’s packs are imported again while “Import standard sticker packs from Discord” is on in Site settings."
         : "";
     if (
-      !confirm(
-        `Delete "${pack.name}" and its ${count} ${count === 1 ? "sticker" : "stickers"}? Messages that used them lose the sticker.${reimport}`,
-      )
+      !await confirmDialog({ title: `Delete "${pack.name}"?`, message: `Its ${plural(count, "sticker")} ${count === 1 ? "is" : "are"} deleted too, and messages that used them lose the sticker.${reimport}`, confirm: "Delete pack" })
     )
       return;
     const done = await act(
@@ -4928,7 +6755,7 @@ function openSticker(pack, sticker, refresh) {
   });
   $("#sticker-back", body).addEventListener("click", () => openStickerPack(pack.id, refresh));
   $("#sticker-delete", body).addEventListener("click", async (e) => {
-    if (!confirm(`Delete "${sticker.name}"? Messages that used it lose the sticker.`)) return;
+    if (!await confirmDialog({ title: `Delete "${sticker.name}"?`, message: "Messages that used it lose the sticker.", confirm: "Delete sticker" })) return;
     const done = await act(
       e.currentTarget,
       () => api(`/admin/sticker-packs/${pack.id}/stickers/${sticker.id}`, { method: "DELETE" }),
@@ -4940,22 +6767,42 @@ function openSticker(pack, sticker, refresh) {
 
 /* ---------- guilds ---------- */
 
-const guildsState = { q: "", offset: 0, limit: 50 };
+const guildsState = { q: "", origin: "local", sort: "newest", offset: 0, limit: 50 };
+const GUILD_SORTS = [
+  ["newest", "Newest first"],
+  ["oldest", "Oldest first"],
+  ["name", "Name, A to Z"],
+  ["members", "Most members"],
+];
 
 async function renderGuilds(view) {
+  const remote = location.hash.split("/")[2] === "remote";
+  if (guildsState.origin !== (remote ? "remote" : "local")) {
+    guildsState.origin = remote ? "remote" : "local";
+    guildsState.offset = 0;
+  }
   mount(
     view,
     html`
             <div class="page-head">
                 <div>
                     <h1>Servers</h1>
-                    <p class="muted">Every server on this instance. Click one to edit, transfer or delete it.</p>
+                    <p class="muted">${
+                      remote
+                        ? "Copies of servers hosted on other instances that people here joined. Their host instance owns their settings, channels and roles. Block a server or its instance on the Federation page."
+                        : "Every server hosted on this instance. Click one to edit, transfer or delete it."
+                    }</p>
                 </div>
+            </div>
+            <div class="row view-switch" role="navigation" aria-label="Servers views">
+                <a class="btn small ${remote ? "" : "primary"}" href="#/guilds" ${remote ? "" : raw('aria-current="page"')}>Servers</a>
+                <a class="btn small ${remote ? "primary" : ""}" href="#/guilds/remote" ${remote ? raw('aria-current="page"') : ""}>Other instances</a>
             </div>
             <div class="row" style="margin-bottom:12px">
                 <label class="grow list-search"
                     >Find servers<input id="guild-search" type="search" placeholder="Search names or IDs" value="${guildsState.q}" aria-controls="guild-results"
                 /></label>
+                <label class="list-filter">Sort<select id="guild-sort" aria-controls="guild-results">${options(GUILD_SORTS, guildsState.sort)}</select></label>
             </div>
             <div class="list-status muted" id="guild-status" role="status" aria-live="polite" hidden></div>
             <div id="guild-results"><div class="spinner">Loading…</div></div>
@@ -4967,12 +6814,15 @@ async function renderGuilds(view) {
   const load = async () => {
     const params = new URLSearchParams({
       q: guildsState.q,
+      origin: guildsState.origin,
+      sort: guildsState.sort,
       limit: guildsState.limit,
-      offset: guildsState.offset,
     });
+    const remember = pageQuery(guildsState, params);
     await requests.load(
       `/admin/guilds?${params}`,
-      ({ guilds, total }) => {
+      ({ guilds, total, next }) => {
+        remember(next);
         mount(
           results,
           guilds.length
@@ -4996,7 +6846,13 @@ async function renderGuilds(view) {
                                                               ${guildIcon(g)}
                                                               <div>
                                                                   <strong class="row" style="gap:6px">${g.name}${g.tag ? tagChip(g.id, g.tag.tag, g.tag.badge_hash) : ""}</strong>
-                                                                  ${g.features.length ? html`<span class="muted">${g.features.slice(0, 3).join(", ")}${g.features.length > 3 ? "…" : ""}</span>` : ""}
+                                                                  ${
+                                                                    g.federated_instance
+                                                                      ? html`<span class="muted">Hosted on ${g.federated_instance}</span>`
+                                                                      : g.features.length
+                                                                        ? html`<span class="muted">${g.features.slice(0, 3).join(", ")}${g.features.length > 3 ? "…" : ""}</span>`
+                                                                        : ""
+                                                                  }
                                                               </div>
                                                           </div>
                                                       </td>
@@ -5009,7 +6865,7 @@ async function renderGuilds(view) {
                                                                 `
                                                           }
                                                       </td>
-                                                      <td>${fmtNumber(g.member_count)}</td>
+                                                      <td class="num">${fmtNumber(g.member_count)}</td>
                                                       <td class="hide-sm">${fmtDay(snowflakeDate(g.id))}</td>
                                                   </tr>
                                               `,
@@ -5019,12 +6875,26 @@ async function renderGuilds(view) {
                               </div>
                               ${pager(total, guildsState)}
                           `
-            : html`
-                <div class="card empty">No servers match.</div>
-              `,
+            : guildsState.q
+              ? emptyCard("No servers match this search. Search by name or ID.", "Clear search")
+              : remote
+                ? emptyCard("No servers from other instances are stored here. They appear once people here join a server on another instance.", "Show local servers")
+                : emptyCard("No servers exist on this instance yet. People create them from the client.", "Open the client"),
         );
+        $("[data-empty-action]", results)?.addEventListener("click", () => {
+          if (!guildsState.q) {
+            if (remote) location.hash = "#/guilds";
+            else location.href = "/app";
+            return;
+          }
+          guildsState.q = "";
+          guildsState.offset = 0;
+          $("#guild-search", view).value = "";
+          load();
+          $("#guild-search", view).focus();
+        });
         for (const row of $$("tbody tr", results))
-          row.addEventListener("click", () => openGuild(row.dataset.id, load));
+          onRowOpen(row, () => openGuild(row.dataset.id, load));
         bindPager(results, total, guildsState, load);
       },
       load,
@@ -5038,10 +6908,15 @@ async function renderGuilds(view) {
     guildsState.offset = 0;
     search();
   });
+  $("#guild-sort", view).addEventListener("change", (e) => {
+    guildsState.sort = e.target.value;
+    guildsState.offset = 0;
+    load();
+  });
   await load();
 }
 
-async function openGuild(id, reload, resourcesOpen = false) {
+async function openGuild(id, reload, openSection = "") {
   const body = openDrawer(
     "Server",
     html`
@@ -5057,6 +6932,62 @@ async function openGuild(id, reload, resourcesOpen = false) {
     return mount(body, html`<p class="form-error">${e.message}</p>`);
   }
   if (!body.isConnected || $("#drawer").hidden) return;
+  if (g.federated_instance) {
+    const host = g.federated_instance;
+    mount(
+      body,
+      html`
+        <div class="ident">
+          ${guildIcon(g, "large")}
+          <div>
+            <h2>${g.name}</h2>
+            <code class="muted">${g.id}</code>
+          </div>
+        </div>
+        <div class="card stack" id="guild-home">
+          <h3>Server on ${host}</h3>
+          <p class="muted" style="margin:0">
+            This server is hosted on ${host}, and this instance keeps a copy because people here joined it. ${host} owns its name, icon, settings, channels and roles,
+            so they can only change there and are read-only here. To keep people here out of it, block the server or ${host} on the
+            ${state.overview.access.operator ? html`<a href="#/federation">Federation page</a>` : "Federation page, which needs the operator right"}.
+          </p>
+          <div class="list">
+            <div class="list-item"><span class="grow muted">Host instance</span><span>${host}</span></div>
+            <div class="list-item"><span class="grow muted">Federated ID</span>${g.canonical ? html`<code>${g.canonical}</code>` : html`<span class="muted">Unknown</span>`}</div>
+            <div class="list-item">
+              <span class="grow muted">Owner</span>
+              ${g.owner ? html`<span class="ident">${avatar(g.owner)}<span>${userName(g.owner)}</span></span>` : "None"}
+              ${g.owner && state.overview.access.users ? html`<button class="btn small ghost" id="open-owner" type="button">Open</button>` : ""}
+            </div>
+            <div class="list-item"><span class="grow muted">Members known here</span><span>${fmtNumber(g.member_count)}</span></div>
+            <div class="list-item"><span class="grow muted">Channels</span><span>${fmtNumber(g.channel_count)}</span></div>
+            <div class="list-item"><span class="grow muted">Description</span><span>${g.description || "Not set"}</span></div>
+          </div>
+        </div>
+        <div class="card danger-zone stack">
+          <h3>Danger zone</h3>
+          <p class="muted" style="margin:0">
+            Deletes this instance's copy of the server with its channels and messages here. The server itself stays on ${host}.
+          </p>
+          <div><button class="btn danger" id="guild-delete" type="button">Delete this copy</button></div>
+        </div>
+      `,
+    );
+    $("#open-owner", body)?.addEventListener("click", () => openUser(g.owner.id));
+    $("#guild-delete", body).addEventListener("click", async (e) => {
+      if (!await confirmDialog({ title: `Delete this copy of ${g.name}?`, message: `The server stays on ${host}. Only this instance's copy and its messages here are removed.`, confirm: "Delete copy" })) return;
+      const done = await act(
+        e.currentTarget,
+        () => api(`/admin/guilds/${g.id}`, { method: "DELETE" }),
+        `This instance's copy of ${g.name} was deleted`,
+      );
+      if (done !== undefined) {
+        closeDrawer();
+        reload?.();
+      }
+    });
+    return;
+  }
   const features = new Set(g.features);
 
   const renderFeatures = () =>
@@ -5118,7 +7049,7 @@ async function openGuild(id, reload, resourcesOpen = false) {
                         >Tag<span class="hint"
                             >Shown next to members' names. Staff can use any text of any length here (server owners are limited to 2–4 letters or numbers). Leave empty to remove
                             the tag.</span
-                        ><input name="tag" autocomplete="off" value="${g.tag?.tag ?? ""}" placeholder="LARP"
+                        ><input name="tag" autocomplete="off" maxlength="32" value="${g.tag?.tag ?? ""}" placeholder="LARP"
                     /></label>
                     <div class="stack" id="tag-badge-fields">
                         <span class="muted">Badge</span>
@@ -5140,7 +7071,7 @@ async function openGuild(id, reload, resourcesOpen = false) {
                     <h3>Feature flags</h3>
                     <div id="feature-chips" class="chips"></div>
                     <div class="row">
-                        <input class="grow" id="feature-input" list="feature-list" placeholder="Add a feature, e.g. VERIFIED" />
+                        <input class="grow" id="feature-input" aria-label="Feature flag" list="feature-list" placeholder="Add a feature, e.g. VERIFIED" />
                         <datalist id="feature-list">${GUILD_FEATURES.map((f) => html`<option value="${f}"></option>`)}</datalist>
                         <button class="btn" type="button" id="feature-add">Add</button>
                     </div>
@@ -5210,12 +7141,12 @@ async function openGuild(id, reload, resourcesOpen = false) {
                             )}
                         </select></label
                     >
-                    <label>Language<input name="preferred_locale" value="${g.preferred_locale ?? "en-US"}" required /></label>
+                    <label>Language<input name="preferred_locale" value="${g.preferred_locale ?? "en-US"}" required maxlength="16" /></label>
                     <label class="toggle"><input name="nsfw" type="checkbox" ${g.nsfw ? raw("checked") : ""} /><span>Age restricted server</span></label>
                 </div>
                 <label
                     >Owner user ID<span class="hint">Transfer ownership to another member of this server.</span
-                    ><input name="owner_id" value="${g.owner?.id ?? ""}" inputmode="numeric"
+                    ><input name="owner_id" value="${g.owner?.id ?? ""}" inputmode="numeric" pattern="[0-9]{1,20}" maxlength="20"
                 /></label>
                 <div class="form-actions"><button class="btn primary" type="submit">Save server</button></div>
             </form>
@@ -5224,6 +7155,26 @@ async function openGuild(id, reload, resourcesOpen = false) {
                 <summary>Manage channels and roles</summary>
                 <p class="muted">Create channels and roles, or edit their details and permissions.</p>
                 <div id="server-resource-body" class="stack"></div>
+            </details>
+            <details class="card server-section" data-section="members">
+                <summary>Members</summary>
+                <p class="muted">Find members to change their nickname and roles, time them out, remove or ban them.</p>
+                <div class="stack" data-section-body></div>
+            </details>
+            <details class="card server-section" data-section="bans">
+                <summary>Bans</summary>
+                <p class="muted">People who can't join this server, with who banned them and why.</p>
+                <div class="stack" data-section-body></div>
+            </details>
+            <details class="card server-section" data-section="invites">
+                <summary>Invites</summary>
+                <p class="muted">Create invite links, see how often each was used and revoke them.</p>
+                <div class="stack" data-section-body></div>
+            </details>
+            <details class="card server-section" data-section="expressions">
+                <summary>Emoji, stickers and sounds</summary>
+                <p class="muted">Rename or delete the server's custom emoji, stickers and soundboard sounds.</p>
+                <div class="stack" data-section-body></div>
             </details>
             <div class="card danger-zone stack">
                 <h3>Danger zone</h3>
@@ -5473,7 +7424,8 @@ async function openGuild(id, reload, resourcesOpen = false) {
       reload?.();
     }
   });
-  $("#server-resources", body).open = resourcesOpen;
+  $("#server-resources", body).open = openSection === "resources";
+  bindGuildSections(body, g, openSection);
 }
 
 /* ---------- system ---------- */
@@ -5500,12 +7452,13 @@ async function renderSystem(view) {
       <div class="page-head">
         <div>
           <h1>System</h1>
-          <p class="muted">The bundled web client, its Vencord mods, the Shop catalogue and voice.</p>
+          <p class="muted">The bundled web client, its Vencord mods, link previews, the Shop catalogue and voice.</p>
         </div>
         <button class="btn" id="system-refresh" type="button">Check again</button>
       </div>
       <div class="stack">
         <div id="system-client" class="stack"><div class="card spinner">Loading client status…</div></div>
+        <div class="card stack" id="system-network"><div class="spinner">Loading link preview status…</div></div>
         <div class="card stack" id="system-voice"><div class="spinner">Loading voice status…</div></div>
         <div class="card stack" id="system-collectibles">
           <div class="spinner">Loading Shop catalogue…</div>
@@ -5525,6 +7478,7 @@ async function renderSystem(view) {
   };
   await Promise.all([
     api("/admin/system/client").then(renderClientStatus, fail($("#system-client"), "Web client")),
+    api("/admin/system/network").then(renderNetworkStatus, fail($("#system-network"), "Link previews")),
     api("/admin/system/voice").then(renderVoiceStatus, fail($("#system-voice"), "Voice")),
     api("/admin/system/collectibles").then(
       renderCollectiblesStatus,
@@ -5759,6 +7713,38 @@ function renderClientStatus({ client, vencord, patch_check: check }) {
   );
 }
 
+function renderNetworkStatus(n) {
+  const el = $("#system-network");
+  if (!el) return;
+  const badge =
+    n.mode === "platform"
+      ? html`<span class="badge ok"><span class="dot"></span>Through Cloudflare</span>`
+      : n.mode === "proxy" && n.reachable
+      ? html`<span class="badge ok"><span class="dot"></span>Through the proxy</span>`
+      : n.mode === "direct"
+        ? html`<span class="badge warn"><span class="dot"></span>Direct</span>`
+        : html`<span class="badge danger"><span class="dot"></span>Refusing public URLs</span>`;
+  mount(
+    el,
+    html`
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Link previews</h2>
+        ${badge}
+      </div>
+      <p class="muted" style="margin:0">
+        Link previews, components media, webhook avatar images and the media proxy fetch user-chosen URLs through the SOCKS5 proxy in
+        <code>PUBLIC_FETCH_PROXY</code>.
+      </p>
+      <div class="list">
+        ${item("PUBLIC_FETCH_PROXY", n.mode === "platform" ? "Not used, Cloudflare Workers fetch from Cloudflare's addresses" : n.proxy ? html`<code>socks5://${n.proxy}</code>` : n.mode === "direct" ? html`<code>direct</code>` : n.mode === "unset" ? "Not set" : "Invalid")}
+        ${n.reachable === null ? "" : item("Proxy connection", n.reachable ? html`<span class="badge ok">Reachable</span>` : html`<span class="badge danger">Unreachable</span>`)}
+        ${item("Third-party requests", n.third_party ? "On" : html`<span class="badge warn">Off</span> <span class="muted">links to other sites get no preview</span>`)}
+        ${n.problem ? item("Problem", html`<span class="form-error">${n.problem}</span>`) : ""}
+      </div>
+    `,
+  );
+}
+
 function renderVoiceStatus(v) {
   const el = $("#system-voice");
   if (!el) return;
@@ -5923,6 +7909,24 @@ function renderCollectiblesStatus(c) {
                     : ""
                 }
                 ${c.last_refresh?.error ? item("Problem", html`<span class="form-error">${c.last_refresh.error}</span>`) : ""}
+                ${
+                  c.cache
+                    ? item(
+                        "Art cache",
+                        `${fmtBytes(c.cache.bytes)} of ${fmtBytes(c.cache.limit_bytes)}, ${fmtNumber(c.cache.objects)} of ${fmtNumber(c.cache.limit_objects)} files`,
+                      )
+                    : ""
+                }
+                ${
+                  c.cache
+                    ? item(
+                        "Evicted from the cache",
+                        c.cache.evicted_objects
+                          ? html`${fmtNumber(c.cache.evicted_objects)} files, ${fmtBytes(c.cache.evicted_bytes)} <span class="muted">(last ${fmtAgo(c.cache.last_evicted_at)})</span>`
+                          : html`<span class="muted">Nothing yet</span>`,
+                      )
+                    : ""
+                }
             </div>
         `,
   );
@@ -5990,7 +7994,7 @@ async function renderStatus(view) {
                                                   <strong>${c.name}</strong>
                                                   ${c.description ? html`<div class="muted">${c.description}</div>` : ""}
                                               </div>
-                                              <select data-status style="width:auto">
+                                              <select data-status style="width:auto" aria-label="Status of ${c.name}">
                                                   ${options(COMPONENT_STATUSES, c.status)}
                                               </select>
                                               <button class="btn small ghost" data-edit type="button">Edit</button>
@@ -6007,8 +8011,8 @@ async function renderStatus(view) {
                         }
                     </div>
                     <form id="component-add" class="row" style="margin-top:12px">
-                        <input name="name" placeholder="Component name, e.g. Gateway" required maxlength="100" class="grow" style="min-width:180px" />
-                        <input name="description" placeholder="Description (optional)" class="grow" style="min-width:180px" />
+                        <input name="name" aria-label="Component name" placeholder="Component name, e.g. Gateway" required maxlength="100" class="grow" style="min-width:180px" />
+                        <input name="description" aria-label="Component description" maxlength="500" placeholder="Description (optional)" class="grow" style="min-width:180px" />
                         <button class="btn" type="submit">Add component</button>
                     </form>
                 </div>
@@ -6018,9 +8022,7 @@ async function renderStatus(view) {
                     ${
                       open.length
                         ? open.map((i) => incidentCard(i, true))
-                        : html`
-                            <div class="card empty">Nothing open. All quiet.</div>
-                          `
+                        : emptyCard("Nothing is open. Incidents and maintenance you report show up here and on the public status page.", "Report incident")
                     }
                 </div>
 
@@ -6029,9 +8031,7 @@ async function renderStatus(view) {
                     ${
                       closed.length
                         ? closed.map((i) => incidentCard(i, false))
-                        : html`
-                            <div class="card empty">No resolved incidents yet.</div>
-                          `
+                        : emptyCard("No resolved incidents yet. Incidents move here once you resolve them.", null)
                     }
                 </div>
             </div>
@@ -6041,6 +8041,7 @@ async function renderStatus(view) {
   const refresh = () => renderStatus(view);
 
   $("#new-incident").addEventListener("click", () => openIncidentForm(components, false, refresh));
+  $("[data-empty-action]", view)?.addEventListener("click", () => openIncidentForm(components, false, refresh));
   $("#new-maintenance").addEventListener("click", () =>
     openIncidentForm(components, true, refresh),
   );
@@ -6080,8 +8081,8 @@ async function renderStatus(view) {
         "Edit component",
         html`<form id="component-edit" class="stack">
                     <label>Name<input name="name" value="${component.name}" required maxlength="100" /></label>
-                    <label>Description<textarea name="description">${component.description ?? ""}</textarea></label>
-                    <label>Position<span class="hint">Lower numbers are listed first.</span><input name="position" type="number" value="${component.position}" /></label>
+                    <label>Description<textarea name="description" maxlength="500">${component.description ?? ""}</textarea></label>
+                    <label>Position<span class="hint">Lower numbers are listed first.</span><input name="position" type="number" step="1" min="-2147483648" max="2147483647" value="${component.position}" /></label>
                     <div class="form-actions"><button class="btn primary" type="submit">Save component</button></div>
                 </form>`,
       );
@@ -6107,9 +8108,7 @@ async function renderStatus(view) {
     });
     $("[data-delete]", row).addEventListener("click", async (e) => {
       if (
-        !confirm(
-          `Delete the "${component.name}" component? It's also removed from incidents that reference it.`,
-        )
+        !await confirmDialog({ title: `Delete the "${component.name}" component?`, message: "It's also removed from incidents that reference it.", confirm: "Delete component" })
       )
         return;
       const done = await act(
@@ -6142,9 +8141,7 @@ async function renderStatus(view) {
     );
     $("[data-delete]", card).addEventListener("click", async (e) => {
       if (
-        !confirm(
-          `Delete "${incident.name}" and its whole timeline? Use an update to resolve it instead if it should stay in the history.`,
-        )
+        !await confirmDialog({ title: `Delete "${incident.name}"?`, message: "Its whole timeline is deleted. Post an update that resolves it instead if it should stay in the history.", confirm: "Delete incident" })
       )
         return;
       const done = await act(
@@ -6184,12 +8181,12 @@ function incidentCard(i, isOpen) {
               isOpen
                 ? html`<form data-update-form class="stack">
                           <div class="row">
-                              <select name="status" style="width:auto">
+                              <select name="status" style="width:auto" aria-label="New state">
                                   ${options(states, states[Math.min(states.findIndex(([k]) => k === i.status) + 1, states.length - 1)][0])}
                               </select>
                               <span class="muted">Posting an update moves the ${isMaintenance ? "maintenance" : "incident"} to this state.</span>
                           </div>
-                          <textarea name="body" placeholder="What's the latest?" required></textarea>
+                          <textarea name="body" aria-label="Update" maxlength="4000" placeholder="What's the latest?" required></textarea>
                           <div class="row" style="justify-content:flex-end">
                               <button class="btn ghost small" data-edit type="button">Edit details</button>
                               <button class="btn ghost small" data-delete type="button">Delete</button>
@@ -6246,7 +8243,7 @@ function openIncidentForm(components, isMaintenance, refresh, existing) {
                               >
                               <label
                                   >Message<span class="hint">The first entry in the public timeline.</span
-                                  ><textarea name="body" required placeholder="${isMaintenance ? "We'll be upgrading…" : "We're looking into reports of…"}"></textarea>
+                                  ><textarea name="body" required maxlength="4000" placeholder="${isMaintenance ? "We'll be upgrading…" : "We're looking into reports of…"}"></textarea>
                               </label>`
                     : ""
                 }
@@ -6504,7 +8501,7 @@ function openAdminChannel(guildId, channel, channels) {
   );
   if (!body) return;
   $("[data-return-server]", body).addEventListener("click", () =>
-    openGuild(guildId, undefined, true),
+    openGuild(guildId, undefined, "resources"),
   );
   const form = $("form", body);
   const field = (name) => form.elements.namedItem(name);
@@ -6551,7 +8548,7 @@ function openAdminChannel(guildId, channel, channels) {
       () => api(path, { method: creating ? "POST" : "PATCH", body: patch }),
       creating ? "Channel created" : "Channel saved",
     );
-    if (result) openGuild(guildId, undefined, true);
+    if (result) openGuild(guildId, undefined, "resources");
   });
 }
 
@@ -6578,7 +8575,7 @@ function openAdminRole(guildId, role, permissions) {
   );
   if (!body) return;
   $("[data-return-server]", body).addEventListener("click", () =>
-    openGuild(guildId, undefined, true),
+    openGuild(guildId, undefined, "resources"),
   );
   $("form", body).addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -6601,7 +8598,7 @@ function openAdminRole(guildId, role, permissions) {
       () => api(path, { method: creating ? "POST" : "PATCH", body: patch }),
       creating ? "Role created" : "Role saved",
     );
-    if (result) openGuild(guildId, undefined, true);
+    if (result) openGuild(guildId, undefined, "resources");
   });
 }
 

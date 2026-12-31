@@ -52,12 +52,14 @@ function connectionHarness() {
     const lifecycle = { state: "running", eventEmitter: new EventEmitter() };
     const sends = [];
     const cleanups = [];
-    const config = { security: {} };
+    const config = { security: {}, limits: { gateway: { pendingConnectionsPerIp: 50 } } };
     const { Connection, openConnections } = load(
         "src/gateway/events/Connection.ts",
         {
             "@spacebar/gateway": { genSessionId: () => "test" },
-            "../util/ClientAddress": load("src/gateway/util/ClientAddress.ts", {}),
+            "../util/ClientAddress": load("src/gateway/util/ClientAddress.ts", {
+                "../../util/util/networking/Cloudflare": require("../../src/util/util/networking/Cloudflare.ts"),
+            }),
             "../util/Send": { Send: async (socket, payload) => sends.push({ socket, payload }) },
             "../util/Constants": { CLOSECODES, OPCODES },
             "../util/Heartbeat": { setHeartbeat() {} },
@@ -69,7 +71,9 @@ function connectionHarness() {
             "./Message": { Message() {} },
             "fast-zlib": { Deflate: class {}, Inflate: class {} },
             "@spacebar/util": { Config: { get: () => config } },
-            "@toondepauw/node-zstd": { Encoder: class {}, Decoder: class {} },
+            "../util/ZstdStream": { ZstdStreamEncoder: class {} },
+            "../util/Compression": { compressors: { deflate: () => ({}), zstd: () => ({}) } },
+            "../util/PendingConnections": { admitPendingConnection: () => true, settlePendingConnection() {} },
             "@spacebar/util/util/ProcessLifecycle": { ProcessLifecycle: lifecycle },
             "../../util/monitoring/Monitoring": { Monitoring: { attachMetric: (_, metric) => metric } },
             "prom-client": {
@@ -80,12 +84,12 @@ function connectionHarness() {
         },
         { setTimeout: () => ({ unref() {} }) },
     );
-    const connect = async (url = "/?v=10&encoding=json") => {
+    const connect = async (url = "/?v=10&encoding=json", remoteAddress = "127.0.0.1") => {
         const socket = new Socket();
         await Connection.call({ clients: new Set() }, socket, {
             url,
             headers: {},
-            socket: { remoteAddress: "127.0.0.1" },
+            socket: { remoteAddress },
         });
         return socket;
     };
@@ -137,8 +141,8 @@ test("standard v parameter accepts 8/9/10, preserves version alias, and rejects 
 
 test("security-rejected handshake is removed from shutdown registry", async () => {
     const h = connectionHarness();
-    h.config.security.cdnSignatureIncludeUserAgent = true;
-    const socket = await h.connect();
+    h.config.security.cdnSignatureIncludeIp = true;
+    const socket = await h.connect(undefined, "");
     assert.equal(socket.closed[0].code, CLOSECODES.Decode_error);
     assert.equal(h.openConnections.length, 0);
     await h.shutdown();
@@ -156,17 +160,14 @@ function messageHarness() {
     class HTTPError extends Error {}
     const { Message } = load("src/gateway/events/Message.ts", {
         "@spacebar/gateway": { CLOSECODES, OPCODES },
-        "harmony-erlpack": {
-            unpack() {
-                throw new Error("Invalid ETF");
-            },
-        },
+        "../util/Constants": { CLOSECODES, OPCODES },
+        "../util/Etf": require("../../src/gateway/util/Etf.ts"),
         "../opcodes": {
             default: undefined,
-            1: async function (data) {
+            1: async (data) => {
                 received.push(data);
             },
-            2: async function () {
+            2: async () => {
                 throw new Error("Handler failed");
             },
         },

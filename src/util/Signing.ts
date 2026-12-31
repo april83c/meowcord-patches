@@ -187,6 +187,7 @@ function calculateHash(request: UrlSignatureData): UrlSignResult {
 }
 
 export const isExpired = (data: UrlSignResult | UrlSignatureData) => {
+    if (!/^[0-9a-f]+$/.test(data.issuedAt) || !/^[0-9a-f]+$/.test(data.expiresAt) || data.issuedAt.length !== data.expiresAt.length) return true;
     // convert issued at
     const issuedAt = parseInt(data.issuedAt, 16);
     const expiresAt = parseInt(data.expiresAt, 16);
@@ -204,13 +205,21 @@ export const isExpired = (data: UrlSignResult | UrlSignatureData) => {
         return true;
     }
 
-    const isValidIssuedAt = issuedAt < currentTime;
+    const isValidIssuedAt = issuedAt <= currentTime;
     if (!isValidIssuedAt) {
         if (process.env["LOG_CDN_SIGNATURES"]) console.debug("[Signing] Signature issued in the future");
         return true;
     }
 
     return false;
+};
+
+export const isRequestSignature = (value: unknown) => {
+    const expected = Config.get().security.requestSignature;
+    if (typeof value !== "string" || !expected) return false;
+    const given = Buffer.from(value);
+    const wanted = Buffer.from(expected);
+    return given.length === wanted.length && timingSafeEqual(given, wanted);
 };
 
 export const hasValidSignature = (req: NewUrlUserSignatureData, sig: UrlSignResult) => {

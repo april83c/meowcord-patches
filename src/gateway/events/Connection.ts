@@ -8,13 +8,13 @@ import { setHeartbeat } from "../util/Heartbeat";
 import { IncomingMessage } from "node:http";
 import { Close } from "./Close";
 import { Message } from "./Message";
-import { Deflate, Inflate } from "fast-zlib";
 import { URL } from "node:url";
 import { Config } from "@spacebar/util";
-import { Decoder, Encoder } from "@toondepauw/node-zstd";
+import { compressors } from "../util/Compression";
 import { ProcessLifecycle } from "@spacebar/util/util/ProcessLifecycle";
 import { Monitoring } from "../../util/monitoring/Monitoring";
 import { Gauge } from "prom-client";
+import { admitPendingConnection, settlePendingConnection } from "../util/PendingConnections";
 
 // TODO: check rate limit
 // TODO: specify rate limit in config
@@ -40,6 +40,7 @@ export async function Connection(this: WS.Server, socket: WebSocket, request: In
     openConnections.push(socket);
     openConnectionCount.set(openConnections.length);
     socket.on("close", () => {
+        settlePendingConnection(socket);
         shutdownConnections.delete(socket);
         const index = openConnections.indexOf(socket);
         if (index !== -1) openConnections.splice(index, 1);
@@ -67,11 +68,14 @@ export async function Connection(this: WS.Server, socket: WebSocket, request: In
     if (ProcessLifecycle.state == "stopping" || ProcessLifecycle.state == "stopped") return await onShutdown();
     shutdownConnections.set(socket, onShutdown);
 
-    const forwardedFor = Config.get().security.forwardedFor;
-    const ipAddress = clientAddress(request, forwardedFor);
+    const { forwardedFor, trustedProxies } = Config.get().security;
+    const ipAddress = clientAddress(request, forwardedFor, trustedProxies);
 
     socket.ipAddress = ipAddress;
     socket.userAgent = request.headers["user-agent"] as string;
+
+    if (!admitPendingConnection(socket, ipAddress, Config.get().limits.gateway.pendingConnectionsPerIp))
+        return socket.close(CLOSECODES.Rate_limited, "Too many connections are waiting to identify.");
 
     if (!ipAddress && Config.get().security.cdnSignatureIncludeIp) {
         console.error("Gateway connection rejected: No IP address found.");
@@ -129,11 +133,10 @@ export async function Connection(this: WS.Server, socket: WebSocket, request: In
         socket.compress = searchParams.get("compress") || "";
         if (socket.compress) {
             if (socket.compress === "zlib-stream") {
-                socket.deflate = new Deflate();
-                socket.inflate = new Inflate();
+                socket.deflate = compressors.deflate();
             } else if (socket.compress === "zstd-stream") {
-                socket.zstdEncoder = new Encoder(6);
-                socket.zstdDecoder = new Decoder();
+                socket.zstdEncoder = compressors.zstd();
+                if (!socket.zstdEncoder) return socket.close(CLOSECODES.Decode_error, "zstd-stream is not supported here, use zlib-stream.");
             } else {
                 console.error(`[Gateway/${socket.user_id}] Unknown compression: ${socket.compress}`);
                 return socket.close(CLOSECODES.Decode_error);

@@ -2,11 +2,14 @@ import { Request, Response, Router } from "express";
 import { HTTPError } from "lambert-server/HTTPError";
 import { Between, FindManyOptions, FindOperator, Not } from "typeorm";
 import { route } from "@spacebar/api/middlewares";
+import { noteRightsBypass, permitted } from "@spacebar/api/util";
 import { Channel, Message } from "@spacebar/database";
 import { MessageDeleteBulkEvent, emitEvent, getPermission, getRights } from "@spacebar/util";
 import { isTextChannel, PurgeSchema } from "@spacebar/schemas";
 
 const router: Router = Router({ mergeParams: true });
+
+export const PURGE_BATCH = 1000;
 
 /**
 TODO: apply the delete bit by bit to prevent client and database stress
@@ -38,7 +41,8 @@ router.post(
             const permissions = await getPermission(req.user_id, channel.guild_id, channel_id);
             permissions.hasThrow("MANAGE_MESSAGES");
             permissions.hasThrow("MANAGE_CHANNELS");
-        }
+        } else if (!(await permitted(async () => (await getPermission(req.user_id, channel.guild_id, channel_id)).has(["MANAGE_MESSAGES", "MANAGE_CHANNELS"]))))
+            await noteRightsBypass(req, "MANAGE_MESSAGES");
 
         const { before, after } = req.body as PurgeSchema;
 
@@ -48,22 +52,13 @@ router.post(
             where: { id?: FindOperator<string> };
         } = {
             order: { id: "ASC" },
-            // take: limit,
+            take: PURGE_BATCH,
+            select: { id: true },
             where: {
                 channel_id,
                 id: Between(after, before), // the right way around
                 author_id: rights.has("SELF_DELETE_MESSAGES") ? undefined : Not(req.user_id),
                 // if you lack the right of self-deletion, you can't delete your own messages, even in purges
-            },
-            relations: {
-                author: true,
-                webhook: true,
-                application: true,
-                mentions: true,
-                mention_roles: true,
-                mention_channels: true,
-                sticker_items: true,
-                attachments: true,
             },
         };
 

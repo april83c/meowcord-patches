@@ -31,12 +31,18 @@ import {
     MessageUpdateEvent,
     PendingInteraction,
     Snowflake,
+    acknowledgeInteraction,
+    releaseInteraction,
+    saveInteraction,
+    uploadDeadline,
     uploadFile,
 } from "@spacebar/util";
 import { assignComponentIds, handleComps, handleMessage, postHandleMessage } from "./Message";
+import { fillComponentMedia } from "../utility/EmbedHandlers";
 import { launchActivity } from "@spacebar/api/activities";
 
 import { COMPONENTS_V2, componentMessageErrors } from "./ComponentValidation";
+import { modalComponentErrors } from "@spacebar/api/util/handlers/FieldCaps";
 
 const SETTABLE_FLAGS =
     Number(MessageFlags.FLAGS.SUPPRESS_EMBEDS) |
@@ -105,8 +111,9 @@ export async function emitInteractionFailure(interaction: Pick<PendingInteractio
     } satisfies InteractionFailureEvent);
 }
 
-export async function fetchInteractionMessage(id: string) {
-    return Message.findOne({ where: { id, flags: undefined }, relations: messageRelations });
+export async function fetchInteractionMessage(id: string | undefined) {
+    if (!id) return null;
+    return Message.findOne({ where: { id }, relations: messageRelations });
 }
 
 export function canReadInteractionMessage(message: Message, channelId: string, userId: string) {
@@ -260,7 +267,7 @@ async function interactionMetadata(interaction: PendingInteraction, extra: Recor
     const user = await User.findOneOrFail({ where: { id: interaction.userId } });
     const targetUserId = [interaction, interaction.triggeringInteraction].find((i) => i?.commandType === ApplicationCommandType.USER)?.targetId;
     const targetUser = targetUserId ? (await User.findOne({ where: { id: targetUserId } }))?.toPublicUser() : undefined;
-    const base = (i: Omit<PendingInteraction, "expires" | "timeout" | "triggeringInteraction">) => ({
+    const base = (i: Omit<PendingInteraction, "triggeringInteraction">) => ({
         id: i.id,
         type: i.type,
         user: user.toPublicUser(),
@@ -398,6 +405,7 @@ export async function editInteractionMessage(
     if (!wasLoading) message.edited_timestamp = new Date();
     await message.save();
     await emitToAudience(message, "MESSAGE_UPDATE", interaction.userId);
+    if (data.components && !(message.flags & EPHEMERAL)) fillComponentMedia(message).catch((e) => console.error("[Interaction] component media unfurl failed", e));
     return message;
 }
 
@@ -434,14 +442,20 @@ export async function processInteractionCallback(interaction: PendingInteraction
     if (!allowed[body.type]?.includes(interaction.type)) throw new ApiError("Interaction callback type is not valid for this interaction", 50035, 400);
     if ((body.type === InteractionCallbackType.UPDATE_MESSAGE || body.type === InteractionCallbackType.DEFERRED_UPDATE_MESSAGE) && !interaction.messageId)
         throw new ApiError("This interaction is not attached to a message", 50035, 400);
+    if (body.type === InteractionCallbackType.MODAL) {
+        const modalErrors = modalComponentErrors(body.data?.components);
+        if (Object.keys(modalErrors).length) throw FieldErrors(modalErrors);
+    }
 
-    clearTimeout(interaction.timeout);
-    interaction.acknowledged = true;
+    if (!(await acknowledgeInteraction(interaction))) throw new ApiError("Interaction has already been acknowledged.", 40060, 400);
 
     if (files.length && "data" in body && body.data && typeof body.data === "object") {
         const folder = Snowflake.generate();
+        const deadline = uploadDeadline();
         const uploaded = await Promise.all(
-            files.map((file) => uploadFile(`/attachments/${interaction.channelId}/${folder}`, file, `application:${interaction.applicationId}`).then((f) => Attachment.create(f))),
+            files.map((file) =>
+                uploadFile(`/attachments/${interaction.channelId}/${folder}`, file, `application:${interaction.applicationId}`, deadline).then((f) => Attachment.create(f)),
+            ),
         );
         (body.data as { attachments?: unknown[] }).attachments = uploaded;
     }
@@ -464,7 +478,7 @@ export async function processInteractionCallback(interaction: PendingInteraction
                 interaction.responseMessageId = interaction.messageId;
                 break;
             case InteractionCallbackType.UPDATE_MESSAGE: {
-                const target = await fetchInteractionMessage(interaction.messageId!);
+                const target = await fetchInteractionMessage(interaction.messageId);
                 if (!target) throw DiscordApiErrors.UNKNOWN_MESSAGE;
                 message = await editInteractionMessage(interaction, target, body.data);
                 interaction.responseMessageId = message.id;
@@ -531,10 +545,12 @@ export async function processInteractionCallback(interaction: PendingInteraction
                 break;
         }
     } catch (error) {
-        interaction.acknowledged = false;
+        interaction.failureSent = true;
+        await releaseInteraction(interaction);
         await emitInteractionFailure(interaction, InteractionFailureReason.UNKNOWN);
         throw error;
     }
+    await saveInteraction(interaction);
 
     if (body.type !== InteractionCallbackType.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT) await emitInteractionSuccess(interaction);
 

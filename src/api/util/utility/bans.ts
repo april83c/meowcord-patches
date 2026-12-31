@@ -1,5 +1,15 @@
-import { AuditLog, Ban, Guild, GuildInsights, Member, Message, User } from "@spacebar/database";
-import { DiscordApiErrors, emitEvent, FieldErrors, GuildBanAddEvent, GuildDeleteEvent, GuildMemberRemoveEvent, MessageDeleteBulkEvent, Snowflake } from "@spacebar/util";
+import { AuditLog, Ban, Guild, GuildInsights, Member, Message, User, VoiceChannels } from "@spacebar/database";
+import {
+    DiscordApiErrors,
+    dropGuildTags,
+    emitEvent,
+    FieldErrors,
+    GuildBanAddEvent,
+    GuildDeleteEvent,
+    GuildMemberRemoveEvent,
+    MessageDeleteBulkEvent,
+    Snowflake,
+} from "@spacebar/util";
 import { AuditLogEvents, PublicUserProjection } from "@spacebar/schemas";
 import { In, MoreThan } from "typeorm";
 
@@ -34,6 +44,10 @@ export async function bannableUsers(guild_id: string, actor_id: string, target_i
     const byId = new Map(members.map((member) => [member.id, member]));
     const actorHighest = highestPosition(byId.get(actor_id), guild_id);
     return candidates.filter((id) => !byId.has(id) || highestPosition(byId.get(id), guild_id) < actorHighest);
+}
+
+export async function assertOutranks(guild_id: string, actor_id: string, target_id: string) {
+    if (!(await bannableUsers(guild_id, actor_id, [target_id])).length) throw DiscordApiErrors.MISSING_PERMISSIONS;
 }
 
 export async function banHierarchy(guild_id: string, actor_id: string) {
@@ -98,7 +112,12 @@ export async function banUsers(opts: { guild_id: string; user_ids: string[]; exe
     );
     for (const member of leaving.filter((member) => bots.has(member.id))) await Member.removeFromGuild(member.id, guild_id);
     if (humans.length) {
+        for (const member of humans) await VoiceChannels.move(guild_id, member.id, null);
         await Member.delete({ guild_id, id: In(humans.map((member) => member.id)) });
+        await dropGuildTags(
+            guild_id,
+            humans.map((member) => member.id),
+        );
         await Guild.decrement({ id: guild_id }, "member_count", humans.length);
         GuildInsights.recordLeave(guild_id, ...humans.map((member) => member.joined_at));
     }
