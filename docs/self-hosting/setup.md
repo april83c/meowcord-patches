@@ -93,7 +93,7 @@ TLS_CERT=/etc/ssl/meowcord.pem TLS_KEY=/etc/ssl/meowcord.key HTTPS_PORT=443 bun 
 
 ## Cloudflare Tunnel with published images
 
-`docker-compose.april.yml` is an alternative to `docker-compose.yml` for a host that accepts no inbound web traffic. It pulls `ghcr.io/april83c/meowcord-patches/server` and `ghcr.io/april83c/meowcord-patches/sfu` instead of building them, leaves out Caddy and runs `cloudflared`, which connects out to Cloudflare and carries the web client, the API and the websockets. The server and Postgres are reachable inside the compose network and nowhere else. The one published port is the voice port, `WRTC_PORT` over UDP, because a tunnel cannot carry that media. It uses the same volumes as `docker-compose.yml`.
+`docker-compose.april.yml` is an alternative to `docker-compose.yml` for a host that accepts no inbound web traffic. It pulls `ghcr.io/april83c/meowcord-patches/server` and `ghcr.io/april83c/meowcord-patches/sfu` instead of building them, leaves out Caddy and runs `cloudflared`, which connects out to Cloudflare and carries the web client, the API and the websockets. The server and Postgres are reachable inside the compose network and nowhere else. The published ports are the voice port, `WRTC_PORT` over UDP, and the TURN relay's ports, `TURN_PORT` over UDP and TCP and 49160 to 49200 over UDP, because a tunnel cannot carry that media. It uses the same volumes as `docker-compose.yml`.
 
 `.github/workflows/docker.yml` builds both images for `linux/amd64` and `linux/arm64` on every push to `main` and on every `v*` tag. It tags them `latest` on `main`, the branch or tag name, and `sha-<short commit>`.
 
@@ -102,7 +102,7 @@ TLS_CERT=/etc/ssl/meowcord.pem TLS_KEY=/etc/ssl/meowcord.key HTTPS_PORT=443 bun 
 3. Add `COMPOSE_FILE=docker-compose.april.yml` to `.env`, so `docker compose` and the helpers in `scripts/ops` use this file without `-f`.
 4. Run `docker compose up -d`.
 
-`WRTC_PUBLIC_IP` is the host's public IPv4 address, or a host name that resolves to it, such as a dynamic DNS name. Behind NAT, forward the UDP port to the host. After the address behind a host name changes, run `docker compose restart sfu server`. Clients learn that address when they join a call, so the tunnel hides the host from text users only.
+`WRTC_PUBLIC_IP` is the host's public IPv4 address, or a host name that resolves to it, such as a dynamic DNS name. Behind NAT, forward the published ports to the host. After the address behind a host name changes, run `docker compose restart sfu server`. Clients learn that address when they join a call, so the tunnel hides the host from text users only.
 
 `MEOWCORD_TAG` selects the image tag, `latest` by default. Update with:
 
@@ -113,7 +113,7 @@ docker compose up -d
 
 When an update changes the Discord build pinned in `client/release.json`, stop the server and refresh the client as [Updates](#updates) shows before starting it again.
 
-The file runs the same `warp` service as `docker-compose.yml`, so the host needs `/dev/net/tun`. It has no TURN relay, because the relay needs more open ports, so calls in servers on other instances are refused.
+The file runs the same `warp` service as `docker-compose.yml`, so the host needs `/dev/net/tun`. Set `TURN_SECRET` to the output of `openssl rand -hex 32` and open the relay's ports to let your users join calls in servers on other instances. Without it those calls are refused.
 
 `scripts/auto-update.sh` rebuilds images from the checkout and checks the server on the host's loopback, so it does not work with this file.
 
